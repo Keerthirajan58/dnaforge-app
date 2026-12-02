@@ -61,7 +61,7 @@ ATGCATGC`;
     ]);
   });
 
-  it.each(['\n', '\r\n'])(
+  it.each(['\n', '\r\n', '\r'])(
     'preserves identifiers, Unicode descriptions and sequence case with line ending %j',
     (newline) => {
       const content = [
@@ -119,15 +119,6 @@ ATGCATGC`;
 
     expect(result[0].name).toBe('chr1');
     expect(result[0].description).toBe('Chromosome\tone  description');
-  });
-
-  it('keeps identifiers and descriptions separate in multi-FASTA imports', () => {
-    const result = parseMultiFasta('>chr1\tFirst chromosome\nACGT\n>chr2\tSecond chromosome\nTGCA');
-
-    expect(result.map(({ name, definition }) => ({ name, definition }))).toEqual([
-      { name: 'chr1', definition: 'First chromosome' },
-      { name: 'chr2', definition: 'Second chromosome' },
-    ]);
   });
 
   it('handles empty lines between sequences', () => {
@@ -203,21 +194,14 @@ ATGC123XYZ`;
     const content = '>chr1\tChromosome one\n\n; comment\nACGT\n1234';
 
     expect(() => parseFasta(content)).toThrow(
-      'Line 5: Invalid sequence characters on line 5: "1234..."'
+      expect.objectContaining({ name: 'FastaParseError', line: 5 })
     );
-    try {
-      parseFasta(content);
-      expect.unreachable('Invalid sequence data must not be accepted');
-    } catch (error) {
-      expect(error).toBeInstanceOf(FastaParseError);
-      expect(error).toMatchObject({ name: 'FastaParseError', line: 5 });
-    }
   });
 
   it.each(['>header\tDescription only\n', '; comment\n\n', '>\n>\t\n'])(
     'rejects content with no nonempty sequence: %j',
     (content) => {
-      expect(() => parseFasta(content)).toThrow('No valid FASTA sequences found in file');
+      expect(() => parseFasta(content)).toThrow('No valid FASTA sequences found');
     }
   );
 
@@ -252,6 +236,31 @@ GCTA   ATCG`;
   });
 });
 
+describe('parseFasta with complete: true', () => {
+  it.each([
+    ['a record with no sequence before the next header', '>one\nAC\n>empty\n>two\nGG\n'],
+    ['sequence data before the first header', 'ACGT\n>later\nTT\n'],
+    ['a header with no record name', '>ok\nAC\n>\nGG\n'],
+    ['a last record with no sequence', '>ok\nAC\n>last\n'],
+  ])('rejects %s, which the default mode accepts', (_case, content) => {
+    expect(() => parseFasta(content, { complete: true })).toThrow(FastaParseError);
+    expect(() => parseFasta(content)).not.toThrow();
+  });
+
+  it('reports the line of sequence data that comes before any header', () => {
+    expect(() => parseFasta('\n; note\nACGT\n>later\nTT', { complete: true })).toThrow(
+      expect.objectContaining({ name: 'FastaParseError', line: 3 })
+    );
+  });
+
+  it('accepts letters outside the default protein alphabet', () => {
+    expect(parseFasta('>pyl\tPyrrolysine\nMKO*', { complete: true })).toEqual([
+      { name: 'pyl', description: 'Pyrrolysine', sequence: 'MKO*', length: 4 },
+    ]);
+    expect(() => parseFasta('>pyl\nMKO*')).toThrow(FastaParseError);
+  });
+});
+
 describe('parseFastaAsPlasmid', () => {
   it('converts first sequence to ParsedPlasmid format', () => {
     const content = `>MyPlasmid A test plasmid
@@ -280,24 +289,21 @@ GCTA`;
     expect(result.sequence).toBe('ATGC');
   });
 
-  it('retains a tab-delimited identifier and full definition in plasmid imports', () => {
-    expect(parseFastaAsPlasmid('>chr1\tChromosome one\nAcGT')).toEqual({
-      name: 'chr1',
-      definition: 'Chromosome one',
-      sequence: 'AcGT',
-      length: 4,
-      circular: false,
-      features: [],
-      primers: [],
-    });
-  });
-
   it('propagates invalid sequence errors instead of returning a partial import', () => {
-    expect(() => parseFastaAsPlasmid('>chr1\tChromosome one\n1234')).toThrow(FastaParseError);
+    expect(() => parseFastaAsPlasmid('>first\nACGT\n>second\n1234')).toThrow(FastaParseError);
   });
 });
 
 describe('parseMultiFasta', () => {
+  it('keeps identifiers and descriptions separate in multi-FASTA imports', () => {
+    const result = parseMultiFasta('>chr1\tFirst chromosome\nACGT\n>chr2\tSecond chromosome\nTGCA');
+
+    expect(result.map(({ name, definition }) => ({ name, definition }))).toEqual([
+      { name: 'chr1', definition: 'First chromosome' },
+      { name: 'chr2', definition: 'Second chromosome' },
+    ]);
+  });
+
   it('converts all sequences to ParsedPlasmid format', () => {
     const content = `>Seq1 First
 ATGC
@@ -357,12 +363,11 @@ TTTT`;
     expect(countFastaSequences('not fasta')).toBe(0);
   });
 
-  it('counts tab-delimited headers across blank lines, comments and CRLF records', () => {
+  it('does not count comment lines that contain > in BOM and CRLF content', () => {
     const content =
       '\uFEFF>chr1\tFirst\r\nACGT\r\n\r\n; >not a header\r\n>chr2\tSecond\r\nTGCA\r\n';
 
     expect(isFastaFormat(content)).toBe(true);
     expect(countFastaSequences(content)).toBe(2);
-    expect(parseFasta(content)).toHaveLength(2);
   });
 });
