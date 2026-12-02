@@ -3,7 +3,7 @@ import { execTool } from './test-helpers';
 import { assertMcpOutput, checkedToolFactory } from '../../../test-utils/mcp-output-test-helper';
 import type { LimsEntity, LimsRegistrySummary, LimsRegistryPreview } from '../../../shared/lims';
 import type { ProjectableEntitySchemaRevisionSnapshot } from '../../../shared/entity-schema';
-import type { ToolFailure } from '../../agent-bridge/public/tool-result';
+import type { ToolFailure } from '../../agent-bridge/tool-result';
 import { registryRepresentationForEntity } from '../../../shared/registry-entity-opening';
 import { PRIMER_ARTIFACT_SCHEMA } from '../../../shared/primer-artifact-schema';
 
@@ -16,7 +16,8 @@ const mocks = vi.hoisted(() => ({
   openLimsEntity: vi.fn(),
   navigateToRegistryEntity: vi.fn(),
 }));
-vi.mock('../../lims/operations', () => ({
+vi.mock('../../lims/operations', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lims/operations')>()),
   queryLimsEntities: mocks.queryLimsEntities,
   queryLimsRegistrySummaries: mocks.queryLimsRegistrySummaries,
   getLimsRegistryPreview: mocks.getLimsRegistryPreview,

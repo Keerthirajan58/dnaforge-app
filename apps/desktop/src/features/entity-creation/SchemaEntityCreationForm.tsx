@@ -10,7 +10,7 @@ import { WorkspaceFolderPicker } from '../../components/WorkspaceFolderPicker';
 import { findContainingPathBoundary } from '../../shared/path-boundary';
 import type { LimsFieldDefinition, LimsSchemaDefinitionView } from '../../shared/lims';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import type { RecordEntityArtifactInput } from '../lims/public/record-entity-artifact';
+import type { RecordEntityArtifactInput } from '../lims/record-entity-artifact';
 import { RegistryEntityLinkField } from '../lims/public/components/registry/RegistryEntityLinkField';
 
 interface SchemaEntityCreationFormProps {

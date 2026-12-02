@@ -1,3 +1,4 @@
+import { emitDesktopEvent } from '../../../shared/desktop-event-bus';
 import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import { Tab } from './Tab';
 import { TabContextMenu } from './TabContextMenu';
@@ -15,7 +16,7 @@ import { soleWritableProjectRoot } from '../../../shared/project-root-selection'
 import { CanvasTabStrip } from './CanvasTabStrip';
 import { requestManagedSequenceRename } from '../../sequence/public/managed-sequence-rename';
 import { projectTabStripTab } from '../tab-menu-presentation';
-import { useSequenceStore } from '../../sequence/public/store';
+import { useSequenceStore } from '../../sequence/store';
 import { sequenceDocumentKey } from '../../../shared/managed-sequence-document';
 
 interface TabBarProps {
@@ -110,11 +111,7 @@ export const TabBar = React.memo(function TabBar({
             const effectiveLabel = usePageStore.getState().pages[tab.entityId]?.title ?? newLabel;
             updateTab(panelId, tabId, { label: effectiveLabel });
             if (artifact) {
-              window.dispatchEvent(
-                new CustomEvent('waypoint:workspace-files-changed', {
-                  detail: { path: artifact.path },
-                })
-              );
+              emitDesktopEvent("waypoint:workspace-files-changed", { path: artifact.path });
             }
           } catch (err) {
             console.warn('[TabBar] Failed to rename backing notebook artifact:', err);

@@ -1,3 +1,4 @@
+import { emitDesktopEvent } from '../../shared/desktop-event-bus';
 import { schemaEntityTypeLabel } from '@waypoint/scientific-artifacts/shared/entity-types';
 import {
   usePresentationOverlay,
@@ -12,13 +13,13 @@ import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useToastStore } from '../../stores/toast-store';
 import { findContainingPathBoundary } from '../../shared/path-boundary';
 import type { LimsSchemaDefinitionView } from '../../shared/lims';
-import { StrainCreationForm } from '../lims/public/components/StrainCreationForm';
-import { getLimsSchemas } from '../lims/public/operations';
+import { StrainCreationForm } from '../lims/components/StrainCreationForm';
+import { getLimsSchemas } from '../lims/operations';
 import {
   recordEntityArtifact,
   EntityArtifactCreationProjectionError,
-} from '../lims/public/record-entity-artifact';
-import type { RecordEntityArtifactInput } from '../lims/public/record-entity-artifact';
+} from '../lims/record-entity-artifact';
+import type { RecordEntityArtifactInput } from '../lims/record-entity-artifact';
 import { useEntityCreationStore } from './entity-creation-store';
 import {
   SchemaEntityCreationForm,
@@ -144,14 +145,10 @@ export function EntityCreationHost({ onOpenRegistryEntity }: EntityCreationHostP
         definition: 'entity-creation-host-created-example',
       }
     );
-    window.dispatchEvent(
-      new CustomEvent('waypoint:workspace-files-changed', {
-        detail: {
+    emitDesktopEvent("waypoint:workspace-files-changed", {
           workspaceRoot: input.workspaceRoot,
           revealPath: saved.artifactPath,
-        },
-      })
-    );
+        });
     onOpenRegistryEntity?.(saved.artifact.id, saved.artifact.name);
   };
 
