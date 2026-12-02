@@ -1,15 +1,23 @@
+import { registerEntityDiscoveryHandlers } from './entity-discovery';
+import { registerEntityReconcileHandlers } from './entity-reconcile';
 import { recoverComputeResult } from '../workspace-git/compute-result-recovery';
 import { configContract } from '../../shared/ipc/config.contract';
 import { registerGoogleSheetsHandlers } from './google-sheets';
 import { registerTrackViewIpcHandlers } from './track-views';
+import { registerSequenceDataLayerIpcHandlers } from './sequence-data-layers';
+import { registerContactSourceIpcHandlers } from './contact-sources';
+import { registerComparisonSourceIpcHandlers } from './comparison-sources';
 import { registerMolecularDocumentIpcHandlers } from './molecular-documents';
-import { handleGroup, mainIpc } from '../../shared/ipc-contract';
+import { handleGroup } from '../../shared/ipc-contract';
+import { runtimeProvenanceContract } from '../../shared/ipc/runtime-provenance.contract';
 import { app } from 'electron';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { getDb, registerDatabaseHandlers } from './database';
 import { registerFilesystemHandlers } from './filesystem';
 import { registerScientificDocumentHandlers } from './scientific-documents';
+import { registerWorkTaskHandlers } from './work-tasks';
+import { requestEntityNavigation } from '../features/entity-navigation';
 import { registerScientificObjectHandlers } from './scientific-objects';
 import { registerPdfExtractionHandlers } from '../pdf-extraction';
 import { registerDialogHandlers } from './dialog';
@@ -104,6 +112,13 @@ export interface RegisterAllIpcHandlersDeps {
   sendComputeJobTerminal?: (event: ComputeJobTerminalEvent) => void;
 }
 
+let activeComputeJobs: ComputeJobRegistry | null = null;
+
+export function stopComputeJobs(): void {
+  activeComputeJobs?.stop();
+  activeComputeJobs = null;
+}
+
 export function registerAllIpcHandlers(deps: RegisterAllIpcHandlersDeps = {}): void {
   handleGroup(pathContract, {
     appDataDir: () => app.getPath('userData'),
@@ -127,36 +142,38 @@ export function registerAllIpcHandlers(deps: RegisterAllIpcHandlersDeps = {}): v
     },
   });
 
-  mainIpc.handle('runtime:getProvenance', async (): Promise<RuntimeProvenance> => {
-    await ensureApiPort();
-    const sidecarSourceFingerprint = await getSidecarSourceFingerprint();
-    const projectRoot = app.isPackaged
-      ? null
-      : (findRepoRoot(process.cwd()) ?? findRepoRoot(app.getAppPath()));
+  handleGroup(runtimeProvenanceContract, {
+    getProvenance: async (): Promise<RuntimeProvenance> => {
+      await ensureApiPort();
+      const sidecarSourceFingerprint = await getSidecarSourceFingerprint();
+      const projectRoot = app.isPackaged
+        ? null
+        : (findRepoRoot(process.cwd()) ?? findRepoRoot(app.getAppPath()));
 
-    return {
-      kind: 'electron-main',
-      appName: app.getName(),
-      appVersion: APP_BUILD.version ?? 'unknown',
-      isPackaged: app.isPackaged,
-      isReleaseBuild: RELEASE_BUILD_IDENTITY.isReleaseBuild,
-      appPath: app.getAppPath(),
-      execPath: process.execPath,
-      cwd: process.cwd(),
-      userDataPath: app.getPath('userData'),
-      projectRoot,
-      apiUrl: getApiUrl(),
-      pid: process.pid,
-      sidecarPid: getSidecarProcessPid(),
-      startedAtMs: mainProcessStartedAtMs,
-      desktopDevPort: process.env.DESKTOP_DEV_PORT ?? null,
-      desktopHmrPort: process.env.DESKTOP_HMR_PORT ?? null,
-      nodeEnv: process.env.NODE_ENV ?? null,
-      waypointTest: process.env.WAYPOINT_TEST ?? null,
-      cacheContractToken: ASSEMBLY_OVERVIEW_CACHE_CONTRACT_TOKEN,
-      buildSourceFingerprint: __WAYPOINT_BUILD_SOURCE_FINGERPRINT__,
-      sidecarSourceFingerprint,
-    };
+      return {
+        kind: 'electron-main',
+        appName: app.getName(),
+        appVersion: APP_BUILD.version ?? 'unknown',
+        isPackaged: app.isPackaged,
+        isReleaseBuild: RELEASE_BUILD_IDENTITY.isReleaseBuild,
+        appPath: app.getAppPath(),
+        execPath: process.execPath,
+        cwd: process.cwd(),
+        userDataPath: app.getPath('userData'),
+        projectRoot,
+        apiUrl: getApiUrl(),
+        pid: process.pid,
+        sidecarPid: getSidecarProcessPid(),
+        startedAtMs: mainProcessStartedAtMs,
+        desktopDevPort: process.env.DESKTOP_DEV_PORT ?? null,
+        desktopHmrPort: process.env.DESKTOP_HMR_PORT ?? null,
+        nodeEnv: process.env.NODE_ENV ?? null,
+        waypointTest: process.env.WAYPOINT_TEST ?? null,
+        cacheContractToken: ASSEMBLY_OVERVIEW_CACHE_CONTRACT_TOKEN,
+        buildSourceFingerprint: __WAYPOINT_BUILD_SOURCE_FINGERPRINT__,
+        sidecarSourceFingerprint,
+      };
+    },
   });
 
   handleGroup(configContract, {
@@ -174,9 +191,12 @@ export function registerAllIpcHandlers(deps: RegisterAllIpcHandlersDeps = {}): v
   });
 
   registerDatabaseHandlers();
+  registerEntityDiscoveryHandlers();
+  registerEntityReconcileHandlers();
   registerFilesystemHandlers();
   registerScientificDocumentHandlers();
   registerScientificObjectHandlers();
+  registerWorkTaskHandlers(nativeDocuments.notebookDocuments, requestEntityNavigation, getDb);
   registerInlineReferenceTargetHandlers();
   registerPdfExtractionHandlers();
   registerDialogHandlers();
@@ -198,6 +218,33 @@ export function registerAllIpcHandlers(deps: RegisterAllIpcHandlersDeps = {}): v
     },
   });
 
+  const recoverLegacyComputeResult = async (
+    job: import('../../shared/compute-jobs-ipc').ComputeJobRecord,
+    assertJobCurrent: () => void = () => {}
+  ) => {
+    if (!job.workspaceRoot || !job.remoteId)
+      throw new Error('The compute result has no native project or provider identity.');
+    const db = getDb();
+    const root = job.workspaceRoot;
+    const assertWorkspace = nativeDocuments.workspaces.capture(root);
+    const assertCurrent = () => {
+      assertJobCurrent();
+      if (getDb() !== db)
+        throw new Error('The application profile changed during result conversion.');
+      assertWorkspace();
+    };
+    await nativeDocuments.flushDirtyDocumentClients();
+    assertCurrent();
+    return nativeDocuments.fileDocuments.withCleanPaths(
+      [resolve(root, 'compute', job.provider, job.remoteId)],
+      () =>
+        recoverComputeResult(
+          db,
+          { workspaceRoot: root, provider: job.provider, remoteId: job.remoteId! },
+          { assertCurrent }
+        )
+    );
+  };
   const computeJobs = new ComputeJobRegistry({
     db: getDb,
     sidecarFetch,
@@ -205,7 +252,10 @@ export function registerAllIpcHandlers(deps: RegisterAllIpcHandlersDeps = {}): v
     grantedCapabilities: () => [...DEFAULT_MCP_GRANT_CAPABILITIES],
     notifyTerminal: deps.sendComputeJobTerminal,
     observeLifecycle: trackComputeJobObserved,
+    recoverLegacyResult: recoverLegacyComputeResult,
   });
+  activeComputeJobs?.stop();
+  activeComputeJobs = computeJobs;
   registerComputeHandlers({
     sidecarFetch: async (pathOrUrl, init) => {
       await sidecarSessionAuthority.waitForReadySnapshot(30_000);
@@ -213,21 +263,14 @@ export function registerAllIpcHandlers(deps: RegisterAllIpcHandlersDeps = {}): v
     },
     grantedCapabilities: () => [...DEFAULT_MCP_GRANT_CAPABILITIES],
     jobs: computeJobs,
-    recoverLegacyResult: async (job) => {
-      const root = job.workspaceRoot!;
-      const assertCurrent = nativeDocuments.workspaces.capture(root);
-      return recoverComputeResult(
-        getDb(),
-        { workspaceRoot: root, provider: job.provider, remoteId: job.remoteId! },
-        { assertCurrent }
-      );
-    },
+    recoverLegacyResult: recoverLegacyComputeResult,
     userManifestsDir: computeUserManifestsDir(app.getPath('userData')),
     restartSidecar,
   });
 
   registerMolecularCatalogHandlers(new MolecularCatalogService(getDb, computeJobs));
   registerMolecularDataHandlers(new MolecularDataService(getDb));
+  nativeDocuments.onLegacyDraftMigrationCompleted(() => computeJobs.retryLegacyResultMigrations());
   computeJobs.start();
   const recoverFeedbackTelemetry = registerFeedbackHandlers({
     captureOrigin: captureFeedbackTelemetryOrigin,
@@ -270,5 +313,8 @@ export function registerAllIpcHandlers(deps: RegisterAllIpcHandlersDeps = {}): v
     appVersion: app.getVersion(),
   });
   registerTrackViewIpcHandlers();
+  registerSequenceDataLayerIpcHandlers();
+  registerContactSourceIpcHandlers();
+  registerComparisonSourceIpcHandlers();
   registerMolecularDocumentIpcHandlers();
 }

@@ -1,15 +1,17 @@
+import { MenuNativeSelect } from '@waypoint/ui-components';
+import { schemaEntityTypeLabel } from '@waypoint/scientific-artifacts/shared/entity-types';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { toUserMessage } from '@waypoint/user-messages';
-import { Button, UI_FIELD_CLASS } from '../../components/ui';
+import { Button } from '../../components/ui';
 import { platform } from '../../platform';
 import {
   LIMS_BUILTIN_ENTITY_SCHEMAS,
   listImportableSheets,
   type LimsImportPlan,
   type LimsSchemaDefinitionView,
-} from '../../shared/lims';
-import type { ImportItem, SpreadsheetImport } from '../workspace-loader/public/import-wizard-state';
-import { importItemSourcePath } from '../workspace-loader/public/import-wizard-state';
+} from '@waypoint/scientific-artifacts/shared/lims';
+import type { ImportItem, SpreadsheetImport } from '../workspace-loader/import-wizard-state';
+import { importItemSourcePath } from '../workspace-loader/import-wizard-state';
 import { getExtension } from '../../utils/fileTypes';
 import {
   acceptLimsImportReviewRecords,
@@ -17,12 +19,12 @@ import {
   executeLimsImportReview,
   mapLimsImportReview,
   prepareLimsImportReview,
-} from '../lims/public/import-review-client';
+} from '../lims/import-review-client';
 import {
   computeImportPlanView,
   LimsImportColumnsPane,
 } from '../lims/public/components/import-record-review';
-import { getLimsSchemas } from '../lims/public/operations';
+import { getLimsSchemas } from '../lims/operations';
 
 interface Props {
   item: ImportItem;
@@ -48,10 +50,10 @@ export function SpreadsheetImportReview({ item, selected, submitted, onChange }:
   const choices = new Map(
     LIMS_BUILTIN_ENTITY_SCHEMAS.filter((schema) => schema.kind === 'entity').map((schema) => [
       schema.name,
-      schema.displayName,
+      schemaEntityTypeLabel(schema),
     ])
   );
-  for (const schema of schemas) choices.set(schema.entityKind, schema.displayName);
+  for (const schema of schemas) choices.set(schema.entityKind, schemaEntityTypeLabel(schema));
 
   const release = (previous: LimsImportPlan | null) => {
     if (!previous) return;
@@ -226,52 +228,59 @@ export function SpreadsheetImportReview({ item, selected, submitted, onChange }:
               <div className="flex flex-wrap items-center gap-3 text-xs">
                 <label className="flex items-center gap-2">
                   Record type
-                  <select
-                    aria-label="Record type"
-                    value={kind}
-                    disabled={busy}
-                    className={UI_FIELD_CLASS}
-                    onChange={(event) => {
-                      const forcedKind = event.currentTarget.value;
-                      changePlan((current) =>
-                        executeLimsImportReview(current, { kind: 'set-source-options', forcedKind })
-                      );
-                    }}
-                  >
-                    <option value="" disabled>
-                      Choose record type
-                    </option>
-                    {[...choices].map(([value, label]) => (
-                      <option key={value} value={value}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {sheets.length > 1 && (
-                  <label className="flex items-center gap-2">
-                    Sheet
-                    <select
-                      aria-label="Sheet"
-                      value={plan.selectedSheet ?? ''}
+                  <span className="block min-w-0 w-full">
+                    <MenuNativeSelect
+                      density="form"
+                      aria-label="Record type"
+                      value={kind}
                       disabled={busy}
-                      className={UI_FIELD_CLASS}
                       onChange={(event) => {
-                        const sheetName = event.currentTarget.value;
+                        const forcedKind = event.currentTarget.value;
                         changePlan((current) =>
                           executeLimsImportReview(current, {
                             kind: 'set-source-options',
-                            sheetName,
+                            forcedKind,
                           })
                         );
                       }}
                     >
-                      {sheets.map((sheet) => (
-                        <option key={sheet.sheetName} value={sheet.sheetName}>
-                          {sheet.sheetName}
+                      <option value="" disabled>
+                        Choose record type
+                      </option>
+                      {[...choices].map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
                         </option>
                       ))}
-                    </select>
+                    </MenuNativeSelect>
+                  </span>
+                </label>
+                {sheets.length > 1 && (
+                  <label className="flex items-center gap-2">
+                    Sheet
+                    <span className="block min-w-0 w-full">
+                      <MenuNativeSelect
+                        density="form"
+                        aria-label="Sheet"
+                        value={plan.selectedSheet ?? ''}
+                        disabled={busy}
+                        onChange={(event) => {
+                          const sheetName = event.currentTarget.value;
+                          changePlan((current) =>
+                            executeLimsImportReview(current, {
+                              kind: 'set-source-options',
+                              sheetName,
+                            })
+                          );
+                        }}
+                      >
+                        {sheets.map((sheet) => (
+                          <option key={sheet.sheetName} value={sheet.sheetName}>
+                            {sheet.sheetName}
+                          </option>
+                        ))}
+                      </MenuNativeSelect>
+                    </span>
                   </label>
                 )}
               </div>

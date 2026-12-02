@@ -1,4 +1,5 @@
-import { resultTool } from '../../agent-bridge/public/tool-result';
+import { emitDesktopEvent } from '../../../shared/desktop-event-bus';
+import { resultTool } from '../../agent-bridge/tool-result';
 import { runPaperTool } from './paper-tool-result';
 import { z } from 'zod';
 import {
@@ -11,7 +12,7 @@ import { platform } from '../../../platform';
 import type { WorkspaceFolder } from '../../../stores/workspaceStore';
 import { capturePaperSourceText } from './capture-paper-source';
 import { resolveMultiRootPath } from './path-utils';
-import { configureSidecarApiClient } from './sidecar-client';
+import { resolveSidecarApiClient } from './sidecar-client';
 
 export const capturePaperUrlSchema = z
   .object({
@@ -48,7 +49,7 @@ export function createCapturePaperUrlTool(folders: WorkspaceFolder[]) {
     inputSchema: capturePaperUrlSchema,
     execute: async (input: CapturePaperUrlInput, context: CapturePaperUrlContext) =>
       runPaperTool('CAPTURE_PAPER_URL_FAILED', async (effects) => {
-        await configureSidecarApiClient('capture_paper_url');
+        const apiClient = await resolveSidecarApiClient('capture_paper_url');
         let response;
         try {
           response = await postPaperSourceExternalPaperSourcePost(
@@ -56,7 +57,7 @@ export function createCapturePaperUrlTool(folders: WorkspaceFolder[]) {
               url: input.url,
               granted_capabilities: context.grantedCapabilities ?? [],
             },
-            { signal: context.abortSignal }
+            apiClient.options({ signal: context.abortSignal })
           );
         } catch (error) {
           if (error instanceof ApiResponseParseError) {
@@ -134,15 +135,11 @@ export function createCapturePaperUrlTool(folders: WorkspaceFolder[]) {
         }
 
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('waypoint:workspace-files-changed', {
-              detail: {
+          emitDesktopEvent("waypoint:workspace-files-changed", {
                 path: destination.absolutePath,
                 workspaceRoot: destination.folder.path,
                 revealPath: destination.absolutePath,
-              },
-            })
-          );
+              });
         }
         return {
           kind: 'pdf' as const,

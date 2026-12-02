@@ -1,15 +1,17 @@
 import type { TabType } from '../features/canvas/types';
+import { TABULAR_DATA_EXTENSIONS } from '../shared/tabular-file-types';
 import {
   TRACK_VIEW_FILE_SUFFIX,
   MOLECULAR_DOCUMENT_FILE_SUFFIX,
   TREE_HIDDEN_COMPOUND_SUFFIXES,
-} from '../shared/registry-file-types';
+} from '@waypoint/scientific-artifacts/shared/registry-file-types';
 import {
   getStructureFileFormat,
   isSupportedSequencePath,
   SUPPORTED_SEQUENCE_EXTENSIONS,
 } from '../shared/scientific-file-types';
 import { scientificPackageKindForMetaPath } from '../shared/scientific-package';
+import { isForgePackageMetaPath } from '../shared/forge-package-path';
 
 export { getStructureFileFormat, type StructureFileFormat } from '../shared/scientific-file-types';
 
@@ -27,8 +29,6 @@ const IMAGE_EXTENSIONS = new Set([
 ]);
 
 const HTML_EXTENSIONS = new Set(['html', 'htm']);
-
-const TABULAR_DATA_EXTENSIONS = new Set(['csv', 'tsv', 'xlsx', 'xls']);
 
 const TEXT_EXTENSIONS = new Set([
   'txt',
@@ -151,6 +151,7 @@ export function getFilename(path: string): string {
 }
 
 export function getTabTypeForFile(path: string): TabType {
+  if (isForgePackageMetaPath(path, 'table.json')) return 'table';
   const ext = getExtension(path);
   const filename = getFilename(path);
   const lowerFilename = filename.toLowerCase();
@@ -275,6 +276,7 @@ export type FileIconCategory =
   | 'generic';
 
 export function getFileIconCategory(path: string): FileIconCategory {
+  if (isForgePackageMetaPath(path, 'table.json')) return 'spreadsheet';
   if (getTabTypeForFile(path) === 'design') return 'design';
   const ext = getExtension(path);
   const filename = getFilename(path);
@@ -354,15 +356,15 @@ const RECOGNIZED_DISPLAY_EXTENSIONS: ReadonlySet<string> = new Set<string>([
 
 export function stripDisplayExtension(name: string): string {
   const lower = name.toLowerCase();
-  for (const compound of TREE_HIDDEN_COMPOUND_SUFFIXES) {
-    if (lower.endsWith(compound) && name.length > compound.length) {
-      return name.slice(0, name.length - compound.length);
-    }
-  }
   const dot = name.lastIndexOf('.');
   if (dot <= 0 || dot === name.length - 1) return name;
-  const ext = name.slice(dot + 1).toLowerCase();
-  return RECOGNIZED_DISPLAY_EXTENSIONS.has(ext) ? name.slice(0, dot) : name;
+  const compound = TREE_HIDDEN_COMPOUND_SUFFIXES.find(
+    (suffix) => lower.endsWith(suffix) && name.length > suffix.length
+  );
+  if (!compound && !RECOGNIZED_DISPLAY_EXTENSIONS.has(name.slice(dot + 1).toLowerCase()))
+    return name;
+  const stem = name.slice(0, compound ? -compound.length : dot);
+  return stem.trim() ? stem : name;
 }
 
 export function isBinaryContent(buffer: Uint8Array, sampleSize = 8192): boolean {

@@ -1,11 +1,16 @@
+import { TABLE_REFERENCE_NOTEBOOK_BLOCK } from '../shared/table-reference-notebook-contract';
+import { notebookTableReference, tableDocumentKey } from '../shared/table-document-reference';
+import { createNotebookTableAliases } from './notebook-table-aliases';
+import type { NativeTableDocumentCommands } from './table-document-commands';
 import { createNotebookConflictRecovery } from './notebook-conflict-recovery';
 import { createNotebookResourceReferences } from './notebook-resource-references';
+import { searchEntitiesInDb } from './entity-discovery';
 import type { RegisteredProjectAuthority } from './registered-project-authority';
 import { prepareNotebookReferenceInsertion } from './notebook-reference-insertion';
 import { resolvePortablePrimerReferencePath } from '../shared/primer-reference-path';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { access, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type Database from 'better-sqlite3';
 import {
   NativeNotebookWorkingCopyOwner,
@@ -13,10 +18,25 @@ import {
   type NativeNotebookScope,
   type NativeNotebookSource,
 } from './notebook-document-owner';
-import { readCanonicalNotebookPackage } from '../db/notebook-package-migration';
+import {
+  readCanonicalNotebookPackage,
+  type PublishNotebookPackageResult,
+} from '../db/notebook-package-migration';
 import { notebookPackagePaths, parseNotebookPackageDocument } from '../db/notebook-package';
 import { contentFingerprint } from '../shared/content-fingerprint';
-import { canonicalNotebookJson } from '../db/notebook-markdown-codec';
+import {
+  canonicalNotebookJson,
+  notebookMarkdownPreamble,
+  notebookPayloadPathsFromMarkdown,
+} from '../db/notebook-markdown-codec';
+import { migrateFlatNotebookInMain } from './notebook-flat-migration';
+import { captureSequenceMigrationAdmission } from './workspace-git/sequence-migration-admission';
+import {
+  captureMigrationGitContent,
+  isOrdinaryMigrationContainer,
+} from './workspace-git/migration-paths';
+import { publishFileContentNoClobber } from './workspace-git/exclusive-file-claim';
+import type { NotebookLegacyProjectMigrationResult } from '../shared/notebook-document';
 import {
   stripWorkspaceScope,
   scopedProjectionId,
@@ -72,12 +92,15 @@ export function createNativeNotebookWorkingCopies(options: {
   db(): Database.Database;
   workspaceRoots(): readonly string[];
   writableWorkspaceRoots(): readonly string[];
+  workspaceAccess?(root: string): { readOnly: boolean } | null;
   profileDirectory(): string;
   captureWorkspace(root: string, mutating: boolean): () => void;
   relocateEntityFile(input: RelocateEntityFileInput): Promise<RelocateEntityFileResult>;
   registeredProjects?: RegisteredProjectAuthority;
+  tableDocuments?: () => Pick<NativeTableDocumentCommands, 'execute'>;
 }): NativeNotebookWorkingCopyOwner {
   const resourceReferences = createNotebookResourceReferences(options);
+  const tableAliases = createNotebookTableAliases(options);
   const legacyFingerprint = (content: unknown) => {
     const text = JSON.stringify(content);
     let hash = 0x811c9dc5;
@@ -139,7 +162,7 @@ export function createNativeNotebookWorkingCopies(options: {
       canonical = await canonicalWorkspacePath({
         workspaceRoot: root,
         path: row.path,
-        allowMissing: false,
+        allowMissing: row.path.toLowerCase().endsWith('.wpnote.json'),
         artifactNoun: 'notebook package',
       });
     const currentPath = workspaceMutationRootIdentity(canonical.candidate);
@@ -157,9 +180,11 @@ export function createNativeNotebookWorkingCopies(options: {
       );
     const assertEnrollment = options.captureWorkspace(root, mutating);
     const writable = () =>
-      options
-        .writableWorkspaceRoots()
-        .some((candidate) => workspaceMutationRootIdentity(candidate) === root);
+      options.workspaceAccess
+        ? options.workspaceAccess(root)?.readOnly === false
+        : options
+            .writableWorkspaceRoots()
+            .some((candidate) => workspaceMutationRootIdentity(candidate) === root);
     let readOnly = row.access_mode !== 'writable' || !writable();
     try {
       assertKnownWorkspaceContentWritable(options.db(), row.root);
@@ -169,9 +194,11 @@ export function createNativeNotebookWorkingCopies(options: {
     const assertCurrent = () => {
       assertEnrollment();
       if (
-        !options
-          .workspaceRoots()
-          .some((candidate) => workspaceMutationRootIdentity(candidate) === root)
+        options.workspaceAccess
+          ? !options.workspaceAccess(root)
+          : !options
+              .workspaceRoots()
+              .some((candidate) => workspaceMutationRootIdentity(candidate) === root)
       )
         throw new NativeDocumentCommandError(
           'OUTSIDE_WORKSPACE',
@@ -216,7 +243,7 @@ export function createNativeNotebookWorkingCopies(options: {
     return { documentId: id, path: currentPath, workspaceRoot: root, readOnly, assertCurrent };
   };
   const load = async (scope: NativeNotebookScope): Promise<NativeNotebookSource> => {
-    const reads = new Map<string, string>(),
+    const reads = new Map<string, Buffer>(),
       missing = new Set<string>();
     const safe = async (path: string) => {
       const member = await canonicalWorkspacePath({
@@ -231,9 +258,9 @@ export function createNativeNotebookWorkingCopies(options: {
       return member.candidate;
     };
     const read = async (path: string) => {
-      const value = await readFile(await safe(path), 'utf8');
-      reads.set(path, value);
-      return value;
+      const bytes = await readFile(await safe(path));
+      reads.set(path, bytes);
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     };
     const legacy = scope.path.toLowerCase().endsWith('.wpnote.json');
     const metadataRaw = await read(legacy ? scope.path : notebookPackagePaths(scope.path).metaPath);
@@ -289,7 +316,7 @@ export function createNativeNotebookWorkingCopies(options: {
     if (stripWorkspaceScope(scope.documentId) !== stripWorkspaceScope(result.metadata.id))
       throw new Error('The notebook package belongs to another identity.');
     for (const [path, value] of reads)
-      if ((await readFile(await safe(path), 'utf8')) !== value)
+      if (!(await readFile(await safe(path))).equals(value))
         throw new Error('The notebook package changed while loading.');
     for (const path of missing) {
       try {
@@ -312,6 +339,12 @@ export function createNativeNotebookWorkingCopies(options: {
         ),
       ],
       fingerprint: contentFingerprint(result.markdown),
+      sourceFileHashes: Object.fromEntries(
+        [...reads].map(([path, bytes]) => [
+          relative(scope.path, path).replace(/\\/g, '/'),
+          createHash('sha256').update(bytes).digest('hex'),
+        ])
+      ),
       metadataRaw,
       preservedPreamble: result.parsed.preservedPreamble,
       preservedTitleProjection: result.parsed.preservedTitleProjection,
@@ -469,9 +502,442 @@ export function createNativeNotebookWorkingCopies(options: {
     }
   };
   const conflictRecovery = createNotebookConflictRecovery(options);
+  const readRetainedRecord = async (id: string): Promise<NativeNotebookRecord | undefined> => {
+    try {
+      const record = JSON.parse(await readFile(recordPath(id), 'utf8')) as NativeNotebookRecord;
+      if (
+        record.version !== 1 ||
+        record.documentId !== id ||
+        !record.path ||
+        typeof record.baselineFingerprint !== 'string' ||
+        typeof record.dirty !== 'boolean'
+      )
+        throw new Error('The retained notebook record is invalid.');
+      return record;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  };
+  const migrationPublications = (root: string) =>
+    join(root, '.dnaforge-notebook-migrations', 'publications');
+  const flatMigrationAuthority = async (scope: NativeNotebookScope) => {
+    const admitted = captureSequenceMigrationAdmission(options.db(), scope.workspaceRoot, {
+      requireWritable: true,
+    });
+    const foreign = options
+      .db()
+      .prepare(
+        'SELECT f.path,f.file_kind,e.type FROM catalog_entity_files f LEFT JOIN catalog_entities e ON e.id=f.entity_id WHERE f.entity_id<>?'
+      )
+      .all(scope.documentId) as Array<{ path: string; file_kind: string; type: string | null }>;
+    const protectedPaths = [...admitted.protectedPaths];
+    for (const row of foreign) {
+      const path = workspaceMutationRootIdentity(row.path);
+      if (await isOrdinaryMigrationContainer({ ...row, path }, scope.path)) continue;
+      protectedPaths.push(row.path);
+    }
+    return {
+      protectedPaths,
+      assertCurrent: () => {
+        scope.assertCurrent();
+        admitted.assertCurrent();
+      },
+    };
+  };
+  const planMigration = async (
+    scope: NativeNotebookScope,
+    raw: string,
+    content: import('@tiptap/core').JSONContent,
+    title: string
+  ) => {
+    const bytes = JSON.stringify({
+      schema: 'dnaforge.notebook-migration-plan.v1',
+      documentId: stripWorkspaceScope(scope.documentId),
+      package: relative(scope.workspaceRoot, scope.path).split(sep).join('/'),
+      originalRaw: raw,
+      content,
+      title,
+    });
+    const directory = migrationPublications(scope.workspaceRoot);
+    await canonicalWorkspacePath({
+      workspaceRoot: scope.workspaceRoot,
+      path: directory,
+      allowMissing: true,
+      artifactNoun: 'notebook migration',
+    });
+    scope.assertCurrent();
+    await mkdir(directory, { recursive: true });
+    const path = join(
+      directory,
+      'plan-' + createHash('sha256').update(bytes).digest('hex') + '.json'
+    );
+    try {
+      await publishFileContentNoClobber(path, bytes);
+      await syncDirectory(directory);
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== 'EEXIST' ||
+        (await readFile(path, 'utf8')) !== bytes
+      )
+        throw error;
+    }
+    return path;
+  };
+  const captureMigration = async (
+    scope: NativeNotebookScope,
+    result: PublishNotebookPackageResult,
+    additional: string[] = [],
+    additionalPins?: Record<string, string | null>
+  ) => {
+    const paths = notebookPackagePaths(scope.path);
+    const markdown = await readFile(paths.markdownPath, 'utf8');
+    if (contentFingerprint(markdown) !== result.canonicalFingerprint)
+      throw new Error('The migrated notebook changed before publication.');
+    const files = [
+      paths.metaPath,
+      paths.markdownPath,
+      paths.migrationJournalPath,
+      ...additional,
+      ...notebookPayloadPathsFromMarkdown(markdown).map((path) => join(scope.path, path)),
+    ];
+    if (result.metadata.migration)
+      files.push(join(paths.metaDir, result.metadata.migration.archivePath));
+    for (const path of files)
+      await canonicalWorkspacePath({
+        workspaceRoot: scope.workspaceRoot,
+        path,
+        allowMissing: true,
+        artifactNoun: 'notebook migration',
+      });
+    const pins = await captureMigrationGitContent(scope.workspaceRoot, files);
+    for (const [path, expected] of Object.entries(additionalPins ?? {})) {
+      const member = relative(scope.workspaceRoot, path).split(sep).join('/');
+      if (pins.expectedContentSha256[member] !== expected)
+        throw new Error(`The retained notebook source changed before publication: ${path}`);
+    }
+    const publication = JSON.stringify({
+      schema: 'dnaforge.notebook-migration-publication.v1',
+      documentId: stripWorkspaceScope(scope.documentId),
+      expectedContentSha256: pins.expectedContentSha256,
+    });
+    const publications = migrationPublications(scope.workspaceRoot);
+    await canonicalWorkspacePath({
+      workspaceRoot: scope.workspaceRoot,
+      path: publications,
+      allowMissing: true,
+      artifactNoun: 'notebook migration',
+    });
+    scope.assertCurrent();
+    await mkdir(publications, { recursive: true });
+    const receipt = join(
+      publications,
+      createHash('sha256').update(publication).digest('hex') + '.json'
+    );
+    try {
+      await publishFileContentNoClobber(receipt, publication);
+      await syncDirectory(publications);
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== 'EEXIST' ||
+        (await readFile(receipt, 'utf8')) !== publication
+      )
+        throw error;
+    }
+    return captureMigrationGitContent(scope.workspaceRoot, [...files, receipt]);
+  };
+  const prepareLegacyNotebook = async (
+    scope: NativeNotebookScope,
+    record?: NativeNotebookRecord,
+    assertScanningProject?: () => void
+  ): Promise<{ scope: NativeNotebookScope; migrated: boolean }> => {
+    if (scope.readOnly) return { scope, migrated: false };
+    const legacyFlat = scope.path.toLowerCase().endsWith('.wpnote.json');
+    let resuming = false;
+    if (legacyFlat) {
+      try {
+        await lstat(scope.path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        resuming = true;
+      }
+    }
+    if (record?.dirty && !resuming) return { scope, migrated: false };
+    const state = await currentLegacyMigration();
+    const ready = resuming || Boolean(state && !state.pendingIds.includes(scope.documentId));
+    if (!ready && !assertScanningProject) return { scope, migrated: false };
+
+    const change = async (publish: () => Promise<boolean>) => {
+      const source = scope;
+      const mutate = () =>
+        withKnownWorkspacePathMutation(options.db(), [source.path], async () => {
+          scope = await resolveDocument(source.documentId, true);
+          if (
+            workspaceMutationRootIdentity(source.path) !==
+              workspaceMutationRootIdentity(scope.path) ||
+            workspaceMutationRootIdentity(source.workspaceRoot) !==
+              workspaceMutationRootIdentity(scope.workspaceRoot)
+          )
+            throw new Error('The notebook migration source moved before publication.');
+          return publish();
+        });
+      if (!assertScanningProject) return mutate();
+      return owner.withCleanPaths([source.path], async () => {
+        assertScanningProject();
+        if (!ready) return false;
+        const migrated = await mutate();
+        if (migrated) await owner.refreshAfterMigration(source.documentId, scope);
+        return migrated;
+      });
+    };
+
+    if (!legacyFlat) {
+      const metadata = JSON.parse(
+        await readFile(notebookPackagePaths(scope.path).metaPath, 'utf8')
+      ) as Record<string, unknown>;
+      if ('formatVersion' in metadata) {
+        const directory = migrationPublications(scope.workspaceRoot);
+        let names: string[] = [];
+        try {
+          names = await readdir(directory);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        for (const name of names.filter((name) => /^plan-[a-f0-9]{64}\.json$/u.test(name))) {
+          const path = join(directory, name);
+          await canonicalWorkspacePath({
+            workspaceRoot: scope.workspaceRoot,
+            path,
+            allowMissing: false,
+            artifactNoun: 'notebook migration',
+          });
+          const bytes = await readFile(path, 'utf8');
+          if ('plan-' + createHash('sha256').update(bytes).digest('hex') + '.json' !== name)
+            throw new Error('The notebook migration plan changed.');
+          const plan = JSON.parse(bytes) as {
+            schema: string;
+            documentId: string;
+            package: string;
+            originalRaw: string;
+            content: import('@tiptap/core').JSONContent;
+            title: string;
+          };
+          if (
+            plan.schema !== 'dnaforge.notebook-migration-plan.v1' ||
+            plan.documentId !== stripWorkspaceScope(scope.documentId) ||
+            plan.package !== relative(scope.workspaceRoot, scope.path).split(sep).join('/')
+          )
+            continue;
+          const relativePlan = relative(scope.workspaceRoot, path).split(sep).join('/');
+          let captured = false;
+          for (const receiptName of names.filter((name) => /^[a-f0-9]{64}\.json$/u.test(name))) {
+            await canonicalWorkspacePath({
+              workspaceRoot: scope.workspaceRoot,
+              path: join(directory, receiptName),
+              allowMissing: false,
+              artifactNoun: 'notebook migration',
+            });
+            const receiptBytes = await readFile(join(directory, receiptName), 'utf8');
+            if (createHash('sha256').update(receiptBytes).digest('hex') + '.json' !== receiptName)
+              throw new Error('The notebook migration publication changed.');
+            const receipt = JSON.parse(receiptBytes) as {
+              expectedContentSha256?: Record<string, string | null>;
+            };
+            if (
+              receipt.expectedContentSha256?.[relativePlan] ===
+              createHash('sha256').update(bytes).digest('hex')
+            )
+              captured = true;
+          }
+          if (captured) continue;
+          await change(async () => {
+            const current = await readCanonicalNotebookPackage(
+              {
+                exists: async (path) => {
+                  try {
+                    await access(path);
+                    return true;
+                  } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+                    throw error;
+                  }
+                },
+                readTextFile: (path) => readFile(path, 'utf8'),
+              },
+              scope.path
+            );
+            if (
+              current.metadata.id !== stripWorkspaceScope(scope.documentId) ||
+              current.parsed.title !== plan.title ||
+              canonicalNotebookJson(current.parsed.content) !==
+                canonicalNotebookJson(plan.content) ||
+              !current.metadata.migration
+            )
+              throw new Error('The interrupted notebook migration changed.');
+            const archived = join(
+              notebookPackagePaths(scope.path).metaDir,
+              current.metadata.migration.archivePath
+            );
+            await canonicalWorkspacePath({
+              workspaceRoot: scope.workspaceRoot,
+              path: archived,
+              allowMissing: false,
+              artifactNoun: 'notebook migration',
+            });
+            if ((await readFile(archived, 'utf8')) !== plan.originalRaw)
+              throw new Error('The interrupted notebook source changed.');
+            await captureMigration(
+              scope,
+              {
+                ...current,
+                markdownBytes: Buffer.byteLength(current.markdown),
+                canonicalFingerprint: contentFingerprint(current.markdown),
+                recovered: true,
+                changed: false,
+              },
+              [path]
+            );
+            return false;
+          });
+        }
+        return { scope, migrated: false };
+      }
+    }
+    const migrated = await change(async () => {
+      if ((await readRetainedRecord(scope.documentId))?.dirty && !resuming) return false;
+      scope.assertCurrent();
+      let result: PublishNotebookPackageResult;
+      let retained: string[] = [];
+      if (legacyFlat) {
+        const oldPath = scope.path;
+        const migrated = await migrateFlatNotebookInMain({
+          db: options.db(),
+          workspaceRoot: scope.workspaceRoot,
+          sourcePath: oldPath,
+          documentId: scope.documentId,
+          ...(await flatMigrationAuthority(scope)),
+        });
+        scope.assertCurrent();
+        result = migrated.result;
+        retained = [...migrated.retainedPaths, oldPath];
+        await captureMigration(
+          { ...scope, path: migrated.packageRoot },
+          result,
+          retained,
+          migrated.expectedContentSha256
+        );
+        bindCatalogEntityFileInDb(options.db(), {
+          entityId: scope.documentId,
+          path: migrated.packageRoot,
+          fileKind: 'waypoint-notebook',
+          workspaceRoot: scope.workspaceRoot,
+          sizeBytes: migrated.result.markdownBytes,
+          status: 'current',
+        });
+        scope = await resolveDocument(scope.documentId, true);
+      } else {
+        const paths = notebookPackagePaths(scope.path);
+        const raw = await readFile(paths.metaPath, 'utf8');
+        const legacy = parseNotebookPackageDocument(raw);
+        if (legacy.id !== stripWorkspaceScope(scope.documentId))
+          throw new Error('The legacy notebook belongs to another identity.');
+        let preamble = '';
+        const content = new NotebookDocumentModel(
+          legacy.content as import('@tiptap/core').JSONContent,
+          legacy.title
+        ).content;
+        const plan = await planMigration(scope, raw, content, legacy.title);
+        try {
+          preamble = notebookMarkdownPreamble(await readFile(paths.markdownPath, 'utf8'));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        result = await publishNotebookPackageV2InMain(
+          {
+            packageRoot: scope.path,
+            workspaceRoot: scope.workspaceRoot,
+            id: legacy.id,
+            title: legacy.title,
+            content,
+            sourceShape: 'v1-package',
+            formerAuthorityRaw: raw,
+            existingMetadataRaw: raw,
+            preservedPreamble: preamble,
+            updatedAt: legacy.updatedAt,
+          },
+          scope.assertCurrent,
+          options.db()
+        );
+        retained = [plan];
+      }
+      if (!legacyFlat) await captureMigration(scope, result, retained);
+      await publishProjection(scope, result.parsed);
+      return true;
+    });
+    return { scope, migrated };
+  };
   const owner: NativeNotebookWorkingCopyOwner = new NativeNotebookWorkingCopyOwner({
+    async resolveTableSource(reference, context) {
+      if (reference.backing.kind !== 'notebook-inline' || reference.binding.kind !== 'current')
+        throw new NativeDocumentCommandError(
+          'TABLE_SOURCE_UNSUPPORTED',
+          'Recovery requires a current notebook-backed table source.',
+          false
+        );
+      const root = workspaceMutationRootIdentity(context.workspaceRoot);
+      if (
+        !options
+          .workspaceRoots()
+          .some((candidate) => workspaceMutationRootIdentity(candidate) === root)
+      )
+        throw new NativeDocumentCommandError(
+          'OUTSIDE_WORKSPACE',
+          'The recovery notebook project is no longer enrolled.',
+          false
+        );
+      const canonical = await canonicalWorkspacePath({
+        workspaceRoot: root,
+        path: context.sourcePath,
+        allowMissing: false,
+        artifactNoun: 'recovery notebook package',
+      });
+      const sourcePath = workspaceMutationRootIdentity(canonical.candidate);
+      const rows = options
+        .db()
+        .prepare(
+          "SELECT e.id,f.path,w.path AS root FROM catalog_entities e JOIN catalog_entity_files f ON f.entity_id=e.id JOIN workspaces w ON w.id=f.workspace_id WHERE e.type IN ('notebook','page') AND e.status='active' AND f.status='current' AND w.archived_at IS NULL AND w.trashed_at IS NULL"
+        )
+        .all() as Array<{ id: string; path: string; root: string }>;
+      const matches = rows.filter(
+        (row) =>
+          workspaceMutationRootIdentity(row.root) === root &&
+          workspaceMutationRootIdentity(row.path) === sourcePath
+      );
+      if (matches.length !== 1)
+        throw new NativeDocumentCommandError(
+          'TABLE_SOURCE_CONTEXT_CHANGED',
+          'The recovery notebook has no unique active native binding at its verified project location.',
+          false
+        );
+      const scope = await resolveDocument(matches[0].id, false);
+      if (
+        workspaceMutationRootIdentity(scope.workspaceRoot) !== root ||
+        workspaceMutationRootIdentity(scope.path) !== sourcePath ||
+        stripWorkspaceScope(scope.documentId) !==
+          stripWorkspaceScope(reference.backing.notebookDocumentId)
+      )
+        throw new NativeDocumentCommandError(
+          'TABLE_SOURCE_CONTEXT_CHANGED',
+          'The current notebook binding does not match the archived portable identity.',
+          false
+        );
+      await load(scope);
+      scope.assertCurrent();
+      return notebookTableReference(scope.documentId, reference.backing.blockId);
+    },
     resolveResourceReference: resourceReferences.resolve,
     prepareResourceReferences: resourceReferences.prepare,
+    prepareTableAliases: tableAliases.prepare,
     inspectConflict: (scope) => conflictRecovery.inspect(scope),
     resolveConflict: (scope, request) => conflictRecovery.resolve(scope, request),
     beginLegacyMigration() {
@@ -534,10 +1000,135 @@ export function createNativeNotebookWorkingCopies(options: {
       }
     },
     resolve: resolveDocument,
+    prepareLoad: async (scope, record) => (await prepareLegacyNotebook(scope, record)).scope,
+    async migrateLegacyProjectFiles(rawRoot) {
+      const root = workspaceMutationRootIdentity(rawRoot);
+      const result: NotebookLegacyProjectMigrationResult = {
+        migrated: 0,
+        issues: [],
+        mutatedGitFiles: [],
+        expectedContentSha256: {},
+      };
+      if (
+        !currentProjects().some((project) => workspaceMutationRootIdentity(project.path) === root)
+      )
+        throw new Error('The notebook project is not enrolled for writing.');
+      const assertCurrent = options.captureWorkspace(root, true);
+      assertCurrent();
+      assertKnownWorkspaceContentWritable(options.db(), root);
+      const rows = options
+        .db()
+        .prepare(
+          "SELECT e.id,f.path FROM catalog_entities e JOIN catalog_entity_files f ON f.entity_id=e.id JOIN workspaces w ON w.id=f.workspace_id WHERE e.type IN ('notebook','page') AND e.status='active' AND f.status='current' AND w.archived_at IS NULL AND w.trashed_at IS NULL"
+        )
+        .all() as Array<{ id: string; path: string }>;
+      for (const row of rows.filter(
+        (row) => findKnownWorkspaceRoot(options.db(), row.path) === root
+      )) {
+        try {
+          assertCurrent();
+          const scope = await resolveDocument(row.id, false);
+          if (
+            workspaceMutationRootIdentity(scope.workspaceRoot) !== root ||
+            workspaceMutationRootIdentity(scope.path) !== workspaceMutationRootIdentity(row.path)
+          )
+            throw new Error('The notebook migration source moved during the project scan.');
+          const prepared = await prepareLegacyNotebook(scope, undefined, assertCurrent);
+          if (prepared.migrated) result.migrated++;
+        } catch (error) {
+          result.issues.push({
+            path: row.path,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      const publications = migrationPublications(root);
+      let receipts: string[] = [];
+      try {
+        receipts = await readdir(publications);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      const ids = new Set(
+        rows
+          .filter((row) => findKnownWorkspaceRoot(options.db(), row.path) === root)
+          .map((row) => stripWorkspaceScope(row.id))
+      );
+      for (const name of receipts) {
+        if (!/^[a-f0-9]{64}\.json$/u.test(name)) continue;
+        const path = join(publications, name);
+        try {
+          await canonicalWorkspacePath({
+            workspaceRoot: root,
+            path,
+            allowMissing: false,
+            artifactNoun: 'notebook migration',
+          });
+          const bytes = await readFile(path, 'utf8');
+          if (createHash('sha256').update(bytes).digest('hex') + '.json' !== name)
+            throw new Error('The notebook migration publication changed.');
+          const receipt = JSON.parse(bytes) as {
+            schema: string;
+            documentId: string;
+            expectedContentSha256: Record<string, string | null>;
+          };
+          if (
+            receipt.schema !== 'dnaforge.notebook-migration-publication.v1' ||
+            !ids.has(receipt.documentId) ||
+            !receipt.expectedContentSha256 ||
+            typeof receipt.expectedContentSha256 !== 'object'
+          )
+            continue;
+          for (const [member, expected] of Object.entries(receipt.expectedContentSha256)) {
+            const file = join(root, member);
+            const rel = relative(root, file);
+            if (
+              !rel ||
+              rel === '..' ||
+              rel.startsWith(`..${sep}`) ||
+              isAbsolute(rel) ||
+              rel.split(sep).includes('.git')
+            )
+              throw new Error('The notebook migration publication escaped its project.');
+            await canonicalWorkspacePath({
+              workspaceRoot: root,
+              path: file,
+              allowMissing: true,
+              artifactNoun: 'notebook migration',
+            });
+            const current = await captureMigrationGitContent(root, [file]);
+            if (current.expectedContentSha256[member] === expected)
+              result.expectedContentSha256[member] = expected;
+          }
+          result.expectedContentSha256[relative(root, path).split(sep).join('/')] = createHash(
+            'sha256'
+          )
+            .update(bytes)
+            .digest('hex');
+        } catch (error) {
+          result.issues.push({
+            path,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      assertCurrent();
+      result.mutatedGitFiles = Object.keys(result.expectedContentSha256);
+      return result;
+    },
     load,
     normalizePath: workspaceMutationRootIdentity,
     async publish(scope, source, content, title) {
+      let phase = 'waiting-project-publication';
+      const trace = (next: string) => {
+        phase = next;
+        try {
+          console.info('[Notebook publication]', { documentId: scope.documentId, phase });
+        } catch {}
+      };
+      trace(phase);
       return withKnownWorkspacePathMutation(options.db(), [scope.path], async () => {
+        trace('reading-current-source');
         scope.assertCurrent();
         const current = await load(scope);
         scope.assertCurrent();
@@ -547,96 +1138,97 @@ export function createNativeNotebookWorkingCopies(options: {
             'The notebook package changed outside this working copy.',
             false
           );
+        if (
+          source.sourceFileHashes &&
+          canonicalNotebookJson(current.sourceFileHashes) !==
+            canonicalNotebookJson(source.sourceFileHashes)
+        )
+          throw new NativeDocumentCommandError(
+            'NOTEBOOK_EXTERNAL_CONFLICT',
+            'The exact saved notebook source bytes changed outside this working copy.',
+            false
+          );
         if (current.publication?.status === 'conflict')
           throw new NativeDocumentCommandError(
             'NOTEBOOK_EXTERNAL_CONFLICT',
             'Compare both retained notebook versions before saving.',
             false
           );
-        let packageRoot = scope.path;
-        if (current.sourceShape === 'legacy-wpnote') {
-          const stem =
-            basename(scope.path)
-              .replace(/\.wpnote\.json$/i, '')
-              .replace(/[/:\\?%*"<>|]/g, '-') || 'Untitled';
-          packageRoot = join(dirname(scope.path), stem);
-          for (let suffix = 2; ; suffix++) {
-            try {
-              await access(packageRoot);
-              packageRoot = join(dirname(scope.path), `${stem} (${suffix})`);
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
-              throw error;
-            }
-          }
-          scope.assertCurrent();
-          await mkdir(packageRoot, { recursive: false });
-        }
-        const result = await publishNotebookPackageV2InMain(
-          {
-            packageRoot,
-            workspaceRoot: scope.workspaceRoot,
-            id: stripWorkspaceScope(scope.documentId),
-            title,
-            content,
-            sourceShape: current.sourceShape ?? 'v2-package',
-            formerAuthorityRaw:
-              current.sourceShape !== 'v2-package' ? current.metadataRaw : undefined,
-            existingMetadataRaw: current.metadataRaw,
-            preservedPreamble: current.preservedPreamble,
-            preservedTitleProjection: current.preservedTitleProjection,
-            expectedCanonicalFingerprint:
-              current.sourceShape === 'v2-package' ? source.fingerprint : undefined,
-          },
-          scope.assertCurrent
-        );
-        const warnings: string[] = [];
+        let result: PublishNotebookPackageResult;
+        trace('publishing-canonical-files');
         let nextScope = scope;
-        if (packageRoot !== scope.path) {
-          if ((await readFile(scope.path, 'utf8')) !== current.metadataRaw)
-            throw new NativeDocumentCommandError(
-              'NOTEBOOK_MIGRATION_PARTIAL',
-              'The new package was published, but the legacy source changed before cutover.',
-              true,
-              [{ path: packageRoot, published: true }]
-            );
+        if (current.sourceShape === 'legacy-wpnote') {
+          const originalPath = scope.path;
+          const migrated = await migrateFlatNotebookInMain({
+            db: options.db(),
+            workspaceRoot: scope.workspaceRoot,
+            sourcePath: scope.path,
+            documentId: scope.documentId,
+            ...(await flatMigrationAuthority(scope)),
+            desired: { content, title, expectedRaw: current.metadataRaw },
+          });
           scope.assertCurrent();
-          await rename(scope.path, scope.path + '.legacy');
-          try {
-            scope.assertCurrent();
-            bindCatalogEntityFileInDb(options.db(), {
-              entityId: scope.documentId,
-              path: packageRoot,
-              fileKind: 'waypoint-notebook',
+          result = migrated.result;
+          trace('canonical-files-published');
+          await captureMigration(
+            { ...scope, path: migrated.packageRoot },
+            result,
+            [...migrated.retainedPaths, originalPath],
+            migrated.expectedContentSha256
+          );
+          bindCatalogEntityFileInDb(options.db(), {
+            entityId: scope.documentId,
+            path: migrated.packageRoot,
+            fileKind: 'waypoint-notebook',
+            workspaceRoot: scope.workspaceRoot,
+            sizeBytes: migrated.result.markdownBytes,
+            modifiedAt: Date.now(),
+            status: 'current',
+          });
+          nextScope = await resolveDocument(scope.documentId, true);
+        } else {
+          const plan =
+            current.sourceShape === 'v1-package'
+              ? await planMigration(scope, current.metadataRaw, content, title)
+              : undefined;
+          result = await publishNotebookPackageV2InMain(
+            {
+              packageRoot: scope.path,
               workspaceRoot: scope.workspaceRoot,
-              sizeBytes: result.markdownBytes,
-              modifiedAt: Date.now(),
-              status: 'current',
-            });
-            nextScope = await resolveDocument(scope.documentId, true);
-          } catch (error) {
-            throw new NativeDocumentCommandError(
-              'NOTEBOOK_MIGRATION_PARTIAL',
-              error instanceof Error ? error.message : String(error),
-              true,
-              [
-                { path: packageRoot, published: true },
-                { path: scope.path + '.legacy', preserved: true },
-              ]
-            );
-          }
+              id: stripWorkspaceScope(scope.documentId),
+              title,
+              content,
+              sourceShape: current.sourceShape ?? 'v2-package',
+              formerAuthorityRaw:
+                current.sourceShape !== 'v2-package' ? current.metadataRaw : undefined,
+              existingMetadataRaw: current.metadataRaw,
+              preservedPreamble: current.preservedPreamble,
+              preservedTitleProjection: current.preservedTitleProjection,
+              expectedCanonicalFingerprint:
+                current.sourceShape === 'v2-package' ? source.fingerprint : undefined,
+            },
+            scope.assertCurrent,
+            options.db()
+          );
+          trace('canonical-files-published');
+          if (current.sourceShape === 'v1-package')
+            await captureMigration(scope, result, plan ? [plan] : []);
         }
+        const warnings: string[] = [];
         try {
           scope = nextScope;
           scope.assertCurrent();
           const db = options.db();
+          trace('publishing-projection');
           await publishProjection(scope, result.parsed);
+          trace('projection-published');
           db.prepare('UPDATE catalog_entities SET name=?,updated_at=? WHERE id=?').run(
             title,
             Date.now(),
             scope.documentId
           );
           const repo = catalog(scope.assertCurrent);
+          trace('binding-catalog-file');
           await repo.bindCatalogEntityToFile({
             entityId: scope.documentId,
             path: scope.path,
@@ -646,6 +1238,7 @@ export function createNativeNotebookWorkingCopies(options: {
             modifiedAt: Date.now(),
             status: 'current',
           });
+          trace('recording-catalog-event');
           await repo.recordCatalogEvent({
             entityId: scope.documentId,
             eventType: 'artifact_updated',
@@ -657,32 +1250,35 @@ export function createNativeNotebookWorkingCopies(options: {
             },
           });
         } catch (error) {
+          try {
+            console.error(
+              '[Notebook publication]',
+              { documentId: scope.documentId, phase, outcome: 'projection-pending' },
+              error
+            );
+          } catch {}
           warnings.push(
             'The notebook package was saved, but its catalog projection needs reconciliation: ' +
               (error instanceof Error ? error.message : String(error))
           );
         }
+        trace('reading-published-source');
+        const publishedSource = await load(nextScope);
+        trace('publication-complete');
         return {
           scope: nextScope,
-          source: {
-            sourceShape: 'v2-package' as const,
-            content: new NotebookDocumentModel(result.parsed.content, result.parsed.title).content,
-            title: result.parsed.title,
-            updatedAt: result.metadata.updatedAt,
-            sizeBytes: result.markdownBytes,
-            fingerprint: result.canonicalFingerprint,
-            metadataRaw: JSON.stringify(result.metadata),
-            preservedPreamble: result.parsed.preservedPreamble,
-            preservedTitleProjection: result.parsed.preservedTitleProjection,
-            publication: readNotebookPublicationInDb(options.db(), {
-              ...nextScope,
-              title: result.parsed.title,
-              content: result.parsed.content,
-              canonicalFingerprint: result.canonicalFingerprint,
-            }),
-          },
+          source: publishedSource,
           warnings,
         };
+      }).catch((error) => {
+        try {
+          console.error(
+            '[Notebook publication]',
+            { documentId: scope.documentId, phase, outcome: 'failed' },
+            error
+          );
+        } catch {}
+        throw error;
       });
     },
     async rename(scope, title) {
@@ -718,7 +1314,8 @@ export function createNativeNotebookWorkingCopies(options: {
           workspaceRoot: scope.workspaceRoot,
           expectedCanonicalFingerprint: before.fingerprint,
         },
-        scope.assertCurrent
+        scope.assertCurrent,
+        options.db()
       );
       let moved = false;
       try {
@@ -741,10 +1338,13 @@ export function createNativeNotebookWorkingCopies(options: {
           }
         }
         const nextScope = await resolveDocument(scope.documentId, true);
-        const recovered = await recoverNotebookPackageRenameIfNeededInMain({
-          workspaceRoot: scope.workspaceRoot,
-          packageRoot: nextPath,
-        });
+        const recovered = await recoverNotebookPackageRenameIfNeededInMain(
+          {
+            workspaceRoot: scope.workspaceRoot,
+            packageRoot: nextPath,
+          },
+          options.db()
+        );
         nextScope.assertCurrent();
         if (!recovered)
           throw new Error('The prepared notebook rename did not publish its canonical result.');
@@ -773,23 +1373,7 @@ export function createNativeNotebookWorkingCopies(options: {
         );
       }
     },
-    async loadRecord(id) {
-      try {
-        const record = JSON.parse(await readFile(recordPath(id), 'utf8')) as NativeNotebookRecord;
-        if (
-          record.version !== 1 ||
-          record.documentId !== id ||
-          !record.path ||
-          typeof record.baselineFingerprint !== 'string' ||
-          typeof record.dirty !== 'boolean'
-        )
-          throw new Error('The retained notebook record is invalid.');
-        return record;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-        throw error;
-      }
-    },
+    loadRecord: readRetainedRecord,
     async storeRecord(record) {
       const identity = { documentId: record.documentId, path: record.path, dirty: record.dirty };
       if (record.dirty) await writeJson(identityPath(record.documentId), identity);
@@ -833,33 +1417,52 @@ export function createNativeNotebookWorkingCopies(options: {
       ).filter((row) => roots.includes(workspaceMutationRootIdentity(row.workspaceRoot)));
     },
     async search(root, query, type, limit) {
-      const pattern = '%' + query.replace(/[\\%_]/g, '\\$&') + '%';
-      const rows = options
-        .db()
-        .prepare(
-          "SELECT e.id AS entityId,e.name,e.type FROM catalog_entities e JOIN workspaces w ON w.id=e.workspace_id WHERE w.path=? AND e.status='active' AND e.type IN ('sequence','notebook','page') AND e.name LIKE ? ESCAPE '\\' ORDER BY e.updated_at DESC LIMIT ?"
-        )
-        .all(root, pattern, limit) as Array<{ entityId: string; name: string; type: string }>;
-      const items = rows.map((row) => ({
-        ...row,
-        type: row.type === 'notebook' ? 'page' : row.type,
-      }));
-      if (!type || type === 'primer') {
-        const primers = options
-          .db()
-          .prepare(
-            "SELECT id AS entityId,name,'primer' AS type FROM primers WHERE name LIKE ? ESCAPE '\\' OR sequence LIKE ? ESCAPE '\\' OR catalog_number LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?"
-          )
-          .all(pattern, pattern, pattern, limit) as Array<{
-          entityId: string;
-          name: string;
-          type: string;
-        }>;
-        items.push(...primers);
-      }
-      return items.filter((item) => !type || item.type === type).slice(0, limit);
+      const page = searchEntitiesInDb(options.db(), {
+        query,
+        scope: { projectRoot: root },
+        filter: { entityTypes: type ? [type] : ['sequence', 'page', 'primer'] },
+        limit,
+      });
+      return page.items.map((entity) => ({ ...entity, entityId: entity.id }));
     },
     async prepareReferenceInsertion(scope, operation) {
+      if (operation.tableReference) {
+        if (operation.referenceId || operation.documentReference || operation.workTask)
+          throw new Error('Supply one table, molecular document or saved result reference.');
+        const data = {
+          reference: operation.tableReference,
+          presentation: operation.presentation ?? 'embed',
+          ...(operation.label ? { label: operation.label } : {}),
+        };
+        const parsed = TABLE_REFERENCE_NOTEBOOK_BLOCK.parseData(data);
+        if (!parsed.ok) throw new Error(parsed.reason);
+        const referenceKey = tableDocumentKey(operation.tableReference);
+        const verify = async () => {
+          scope.assertCurrent();
+          const tables = options.tableDocuments?.();
+          if (!tables) throw new Error('The native table reference owner is unavailable.');
+          const result = await tables.execute({
+            kind: 'resolve',
+            reference: operation.tableReference!,
+          });
+          if (
+            result.kind !== 'resolved' ||
+            tableDocumentKey(result.table.reference) !== referenceKey
+          )
+            throw new Error('The table reference changed while preparing its notebook placement.');
+          scope.assertCurrent();
+        };
+        await verify();
+        return {
+          block: {
+            type: 'embed',
+            attrs: { type: 'table-reference', version: 1, refId: randomUUID(), data },
+          },
+          verify,
+        };
+      }
+      if (operation.presentation !== undefined)
+        throw new Error('A table presentation requires a table reference.');
       return prepareNotebookReferenceInsertion(options.db(), scope, operation);
     },
     async prepareInsertion(scope, source) {
@@ -1243,7 +1846,8 @@ export function createNativeNotebookWorkingCopies(options: {
                 content: { type: 'doc', content: [{ type: 'paragraph' }] },
                 sourceShape: 'new-package',
               },
-              assertCurrent
+              assertCurrent,
+              options.db()
             );
             published = true;
             assertCurrent();

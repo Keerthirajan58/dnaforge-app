@@ -11,11 +11,12 @@ import {
 } from '../reference-view-compatibility';
 import { SavedTrackViews } from './SavedTrackViews';
 import { Button, TextField, UI_MODAL_LAYER_CLASS } from '../../../components/ui';
+import { INTERACTION_CLASS, MenuSearchInput } from '@waypoint/ui-components';
 import { ReferenceSavedViewMenu } from './ReferenceSavedViewMenu';
 import { projectSavedTrackView } from '../track-view-library';
 import { assertTrackViewReference, openSavedTrackView } from '../open-track-view';
 import { recoverScenarioTrackView } from '../recover-scenario-track-view';
-import type { SavedTrackView } from '../../../shared/track-view';
+import { validateTrackViewDocument, type SavedTrackView } from '../../../shared/track-view';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   REFERENCE_ASSEMBLY_CATALOG,
@@ -27,8 +28,8 @@ import {
 import { CloseIcon, ImportIcon, OpenExternalIcon } from '../../../components/icons';
 import { platform } from '../../../platform';
 import { openAssembly } from '../openAssembly';
-import { useCanvasStore } from '../../canvas/public/store';
-import { captureDocumentActivation } from '../../canvas/public/present-document';
+import { useCanvasStore } from '../../canvas/store';
+import { captureDocumentActivation } from '../../canvas/present-document';
 import type { OpenAssemblyProgress } from '../openAssembly';
 import { INDEXED_ANNOTATION_COLOR_BASIS_THEME } from '@waypoint/genome-renderer/pure';
 import type {
@@ -88,9 +89,6 @@ interface ReferenceGenomePickerProps {
 
 const RETIRED_REFERENCE_IDS = new Set(['puc19-l09137-2']);
 
-const REFERENCE_OPEN_BUTTON_CLASS =
-  'pointer-events-auto relative z-20 inline-flex items-center rounded-md bg-black/[0.04] px-2.5 py-1 font-medium text-fg transition-colors duration-150 ease-out enabled:hover:bg-black/[0.14] focus-visible:bg-black/[0.14] focus-visible:outline-none disabled:cursor-wait disabled:opacity-60 dark:bg-white/[0.055] dark:enabled:hover:bg-white/[0.18] dark:focus-visible:bg-white/[0.18]';
-
 function ReferenceOpenButton({
   name,
   onClick,
@@ -101,15 +99,11 @@ function ReferenceOpenButton({
   disabled: boolean;
 }) {
   return (
-    <button
-      type="button"
-      aria-label={`Open ${name}`}
-      onClick={onClick}
-      disabled={disabled}
-      className={REFERENCE_OPEN_BUTTON_CLASS}
-    >
-      Open
-    </button>
+    <span className="pointer-events-auto relative z-20 inline-flex">
+      <Button type="button" aria-label={`Open ${name}`} onClick={onClick} disabled={disabled}>
+        Open
+      </Button>
+    </span>
   );
 }
 
@@ -267,7 +261,7 @@ function SortableReferenceHeader({
       <button
         type="button"
         aria-label={`Sort by ${label}`}
-        className={`inline-flex w-full items-center gap-1 text-left transition-colors hover:text-fg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+        className={`${INTERACTION_CLASS} inline-flex w-full items-center gap-1 text-left ${
           active ? 'font-bold text-accent' : ''
         }`}
         onClick={() => onSort(column)}
@@ -506,14 +500,14 @@ export function ReferenceGenomePicker({
       const revision = ++hostedRefreshRevision;
       void platform()
         .referenceAssets.listHosted()
-        .then((entries) => {
-          if (!cancelled && revision === hostedRefreshRevision) {
-            setHostedReferences(entries.filter((entry) => !RETIRED_REFERENCE_IDS.has(entry.id)));
-          }
-        })
-        .catch(() => {
-          if (!cancelled && revision === hostedRefreshRevision) setHostedReferences([]);
-        });
+        .then(
+          (entries) => {
+            if (!cancelled && revision === hostedRefreshRevision) {
+              setHostedReferences(entries.filter((entry) => !RETIRED_REFERENCE_IDS.has(entry.id)));
+            }
+          },
+          () => {}
+        );
     };
     refreshHosted();
     const unsubscribe = platform().referenceAssets.onPreparationProgress((progress) => {
@@ -922,8 +916,12 @@ export function ReferenceGenomePicker({
         next.add(hosted.id);
         return next;
       });
-      const refreshed = await platform().referenceAssets.listHosted();
-      setHostedReferences(refreshed.filter((entry) => !RETIRED_REFERENCE_IDS.has(entry.id)));
+      const refreshed = await platform()
+        .referenceAssets.listHosted()
+        .catch(() => null);
+      if (refreshed) {
+        setHostedReferences(refreshed.filter((entry) => !RETIRED_REFERENCE_IDS.has(entry.id)));
+      }
       setStatusByEntry((current) => ({ ...current, [hosted.id]: 'idle' }));
       setHostedProgressByEntry((current) => {
         const next = { ...current };
@@ -988,9 +986,27 @@ export function ReferenceGenomePicker({
 
   const resolvePortableReference = useCallback(
     async (
-      reference: RestoredPortableGenomeViewState['reference']
+      reference: RestoredPortableGenomeViewState['reference'],
+      managedView?: SavedTrackView
     ): Promise<PreparedReferenceAssemblyEntryV1> => {
       if (reference.kind === 'hosted-reference') {
+        const hosted = (await platform().referenceAssets.listHosted()).find(
+          (entry) => entry.id === reference.catalogId
+        );
+        if (!hosted) {
+          const local = (await platform().referenceAssets.listLocal()).find(
+            (entry) => entry.id === reference.catalogId
+          );
+          if (!local) {
+            throw new Error(
+              `Saved view reference ${reference.catalogId} is not available in this library.`
+            );
+          }
+          if (!managedView || local.portableView) {
+            assertPreparedReferenceMatchesPortableView(local, reference);
+          }
+          return local;
+        }
         let installed = await platform().referenceAssets.installHosted({
           catalogId: reference.catalogId,
           themeMode: INDEXED_ANNOTATION_COLOR_BASIS_THEME,
@@ -1048,6 +1064,8 @@ export function ReferenceGenomePicker({
   const openRestoredPortableView = useCallback(
     async (session: PortableRecoverySession) => {
       const { operationId, restored, prepared, managedView } = session;
+      const useManagedReferenceAdmission =
+        managedView && restored.reference.kind === 'hosted-reference' && !prepared.portableView;
       const assembly = buildGenomeAssembly(prepared, (relativePath) => relativePath);
       const reboundReference =
         managedView &&
@@ -1072,7 +1090,7 @@ export function ReferenceGenomePicker({
         length: chromosome.length,
       }));
       const compatibility =
-        restored.reference.kind === 'hosted-reference'
+        restored.reference.kind === 'hosted-reference' && !useManagedReferenceAdmission
           ? assertPreparedReferenceMatchesPortableView(prepared, restored.reference)
           : { annotationsUpdated: false };
       const annotation =
@@ -1130,46 +1148,67 @@ export function ReferenceGenomePicker({
         visibleAnnotationTrackIds,
         orderedAnnotationTrackIds: [...annotation.orderedTrackIds],
       };
-      const tabId = await openAssembly(prepared, {
+      const placementOptions = {
         ...(backgroundFileOpen && pendingGenomeViewFileOpen()?.tabId
           ? { intoTabId: pendingGenomeViewFileOpen()!.tabId }
           : {}),
         ...(pendingGenomeViewFileOpen()?.placement
           ? { placement: pendingGenomeViewFileOpen()!.placement }
           : {}),
-        ...(managedView
-          ? {
-              viewEntity: {
-                id: managedView.document.id,
-                name: managedView.document.name,
-              },
-              validateReference: (state: Parameters<typeof assertTrackViewReference>[1]) =>
-                assertTrackViewReference(validationDocument!, state),
-            }
-          : {}),
-        initialAnnotationMapperPolicy: { ...restored.annotation.policy },
-        annotationThemeMode: INDEXED_ANNOTATION_COLOR_BASIS_THEME,
         commitGuard: () => isCurrentPortableViewOperation(operationId),
-        restoreView: {
-          scope: managedView?.document.scope ?? restoredViewport.scope,
-          dataTracks: restoredTracks.dataTracks,
-          bamTracks: [...restoredTracks.bamTracks],
-          ...(managedTracks
-            ? {
-                signalReadPileupViews: managedTracks.signalReadPileupViews,
-                primerBindings: managedTracks.primerBindings,
-                userAnnotations: managedTracks.userAnnotations,
-              }
-            : {}),
-          ...(restoredTracks.variantSource ? { variantSource: restoredTracks.variantSource } : {}),
-          annotationTrackTypes,
-          indexedViewport: {
-            start0: restoredViewport.globalStart0,
-            end0: restoredViewport.globalEnd0,
-          },
-          command: restoreCommand,
-        },
-      });
+      };
+      const tabId = useManagedReferenceAdmission
+        ? await openSavedTrackView(
+            {
+              ...managedView,
+              document: validateTrackViewDocument({
+                ...managedView.document,
+                ...managedTracks,
+                dataTracks: [...restoredTracks.dataTracks],
+                bamTracks: [...restoredTracks.bamTracks],
+              }),
+            },
+            placementOptions
+          )
+        : await openAssembly(prepared, {
+            ...placementOptions,
+            ...(managedView
+              ? {
+                  viewEntity: {
+                    id: managedView.document.id,
+                    name: managedView.document.name,
+                  },
+                  validateReference: (state: Parameters<typeof assertTrackViewReference>[1]) =>
+                    assertTrackViewReference(validationDocument!, state),
+                }
+              : {}),
+            initialAnnotationMapperPolicy: { ...restored.annotation.policy },
+            annotationThemeMode: INDEXED_ANNOTATION_COLOR_BASIS_THEME,
+            restoreView: {
+              scope: managedView?.document.scope ?? restoredViewport.scope,
+              dataTracks: restoredTracks.dataTracks,
+              bamTracks: [...restoredTracks.bamTracks],
+              ...(managedTracks
+                ? {
+                    sequenceDataLayers: managedTracks.sequenceDataLayers,
+                    contactProjection: managedTracks.contactProjection,
+                    comparisonProjection: managedTracks.comparisonProjection,
+                    signalReadPileupViews: managedTracks.signalReadPileupViews,
+                    primerBindings: managedTracks.primerBindings,
+                    userAnnotations: managedTracks.userAnnotations,
+                  }
+                : {}),
+              ...(restoredTracks.variantSource
+                ? { variantSource: restoredTracks.variantSource }
+                : {}),
+              annotationTrackTypes,
+              indexedViewport: {
+                start0: restoredViewport.globalStart0,
+                end0: restoredViewport.globalEnd0,
+              },
+              command: restoreCommand,
+            },
+          });
       if (!isCurrentPortableViewOperation(operationId)) return;
       if (!tabId) {
         throw new Error(`Reference ${prepared.name} was admitted but could not be opened.`);
@@ -1316,7 +1355,7 @@ export function ReferenceGenomePicker({
         const restored = restorePortableGenomeView(recoveryDocument);
         let prepared: PreparedReferenceAssemblyEntryV1;
         try {
-          prepared = await resolvePortableReference(restored.reference);
+          prepared = await resolvePortableReference(restored.reference, managedView);
         } catch (error) {
           if (!isCurrentPortableViewOperation(operationId)) return;
           if (!(error instanceof PortableReferenceMissingError)) throw error;
@@ -1633,7 +1672,7 @@ export function ReferenceGenomePicker({
         <span>Opening saved view…</span>
         <button
           type="button"
-          className="rounded px-2 py-1 text-fg-muted hover:bg-bg-subtle hover:text-fg disabled:opacity-50"
+          className={`${INTERACTION_CLASS} rounded px-2 py-1 text-fg-muted`}
           onClick={closePicker}
           disabled={portableViewCommitInProgress}
         >
@@ -1813,14 +1852,15 @@ export function ReferenceGenomePicker({
             >
               References
             </h2>
-            <input
-              type="text"
-              data-testid="reference-library-search"
-              value={filter}
-              onChange={(event) => setFilter(event.target.value)}
-              placeholder="Search references and saved views"
-              className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-3 text-sm text-fg placeholder:text-fg-subtle focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
-            />
+            <div className="min-w-0 flex-1">
+              <MenuSearchInput
+                type="text"
+                data-testid="reference-library-search"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+                placeholder="Search references and saved views"
+              />
+            </div>
             <span className="shrink-0 text-xs text-fg-subtle">
               {totalGenomeRows} {totalGenomeRows === 1 ? 'genome' : 'genomes'}
             </span>
@@ -1831,7 +1871,7 @@ export function ReferenceGenomePicker({
               data-testid="reference-picker-open-saved-view"
               disabled={pickerOperationInFlight}
               onClick={() => void handleOpenPortableView()}
-              className="h-8 rounded border border-border bg-bg px-3 text-xs font-medium text-fg hover:bg-bg-subtle disabled:cursor-wait disabled:opacity-60"
+              className={`${INTERACTION_CLASS} h-8 rounded px-3 text-xs font-medium text-fg disabled:cursor-wait`}
             >
               {portableViewState === 'opening' ? 'Opening view file…' : 'Open view file…'}
             </button>
@@ -1858,7 +1898,7 @@ export function ReferenceGenomePicker({
                 disabled={portableViewCommitInProgress}
                 onClick={closePicker}
                 aria-label="Close"
-                className="ml-1 rounded p-2 text-fg-muted transition-colors hover:bg-bg-muted hover:text-fg"
+                className={`${INTERACTION_CLASS} ml-1 rounded p-2 text-fg-muted`}
               >
                 <CloseIcon size={16} />
               </button>
@@ -2452,7 +2492,7 @@ export function ReferenceGenomePicker({
                   aria-label="Cancel adding reference"
                   disabled={importInFlight}
                   onClick={closeImportModal}
-                  className="rounded p-2 text-fg-muted hover:bg-bg-muted hover:text-fg disabled:cursor-wait disabled:opacity-50"
+                  className={`${INTERACTION_CLASS} rounded p-2 text-fg-muted disabled:cursor-wait`}
                 >
                   <CloseIcon size={16} />
                 </button>

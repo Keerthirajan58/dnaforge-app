@@ -7,16 +7,16 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..agent_analysis_runs import register_agent_analysis_run
-from ..agent_artifacts import register_agent_artifact
-from ..agent_resource_links import register_agent_resource_link
-from ..agent_workflows import (
+from ..agent.analysis_runs import register_agent_analysis_run
+from ..agent.artifacts import register_agent_artifact
+from ..agent.managed_annotation_tools import register_managed_annotation_agent_tools
+from ..agent.resource_links import register_agent_resource_link
+from ..agent.workflows import (
     build_workflow_run_preparation,
     owned_workflow_ledger_filter,
 )
-from ..agent_workspace_authority import resolve_artifact_workspace_roots
+from ..agent.workspace_authority import resolve_artifact_workspace_roots
 from ..control_plane import get_control_plane_store
-from ..managed_annotation_agent_tools import register_managed_annotation_agent_tools
 from ..managed_annotation_document_tools import (
     register_managed_annotation_document_tools,
 )
@@ -44,7 +44,7 @@ async def echo_handler(args: dict[str, Any], context: ToolContext) -> dict[str, 
         if isinstance(delay_ms, int) and not isinstance(delay_ms, bool):
             await asyncio.sleep(max(0, min(delay_ms, 30_000)) / 1000)
     if context.cancel_event.is_set():
-        return {"canceled": True, "jobId": context.job_id}
+        raise asyncio.CancelledError
     return {"echo": args, "jobId": context.job_id}
 
 
@@ -56,7 +56,7 @@ async def prepare_workflow_run_handler(
     args: dict[str, Any], context: ToolContext
 ) -> dict[str, Any]:
     if context.cancel_event.is_set():
-        return {"canceled": True, "jobId": context.job_id}
+        raise asyncio.CancelledError
     workflow_id = args.get("workflowId") or args.get("workflow_id")
     if not isinstance(workflow_id, str) or not workflow_id:
         raise ValueError("workflowId must be a non-empty string.")
@@ -84,7 +84,7 @@ async def register_artifact_handler(
     args: dict[str, Any], context: ToolContext
 ) -> dict[str, Any]:
     if context.cancel_event.is_set():
-        return {"canceled": True, "jobId": context.job_id}
+        raise asyncio.CancelledError
     try:
         roots = await resolve_artifact_workspace_roots(
             get_control_plane_store().get_agent_identity(context.agent_identity_id),
@@ -109,7 +109,7 @@ async def create_analysis_run_handler(
     args: dict[str, Any], context: ToolContext
 ) -> dict[str, Any]:
     if context.cancel_event.is_set():
-        return {"canceled": True, "jobId": context.job_id}
+        raise asyncio.CancelledError
     try:
         return register_agent_analysis_run(
             args,
@@ -129,7 +129,7 @@ async def create_resource_link_handler(
     args: dict[str, Any], context: ToolContext
 ) -> dict[str, Any]:
     if context.cancel_event.is_set():
-        return {"canceled": True, "jobId": context.job_id}
+        raise asyncio.CancelledError
     return register_agent_resource_link(
         args,
         agent_identity_id=context.agent_identity_id,

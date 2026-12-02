@@ -1,45 +1,18 @@
-import { drizzle } from 'drizzle-orm/sqlite-proxy';
-import * as schema from './schema';
 import { platform } from '../platform';
+import { isDesktopRuntime } from '../utils/environment';
 import type {
   ChatTurnIpcStatus,
   CommitChatTurnTerminalStateRequest,
   CommitChatTurnTerminalStateResult,
   CreateChatTurnWithUserMessageRequest,
 } from '../shared/chat-turn-ipc';
-import type { SqliteIpcRow, SqliteIpcValue } from '../shared/sqlite-ipc';
 import {
   isAgentAttachmentManifest,
   type AgentAttachmentManifest,
 } from '../shared/agent-attachments';
 import type { AgentStructuredOutputReceipt } from '../shared/agent-structured-output';
 export { getSetting, setSetting } from './settings';
-import { waitForWorkspaceSyncDatabase } from './workspace-sync-retry';
-
-export const db = drizzle<typeof schema>(
-  async (sql, params, method) => {
-    const sqlite = platform().db;
-
-    try {
-      return await waitForWorkspaceSyncDatabase(async () => {
-        if (method === 'run') {
-          const result = await sqlite.execute(sql, params as SqliteIpcValue[]);
-          return { rows: [], ...result };
-        } else {
-          const rows = await sqlite.select<SqliteIpcRow[]>(sql, params as SqliteIpcValue[]);
-          const results = rows.map((row) => Object.values(row));
-          return { rows: method === 'all' ? results : results[0] };
-        }
-      });
-    } catch (error) {
-      console.error('Database error:', error);
-      console.error('Query:', sql);
-      console.error('Params:', params);
-      throw error;
-    }
-  },
-  { schema, logger: import.meta.env.DEV }
-);
+export { db } from './connection';
 
 export function getConnection(): ReturnType<typeof platform>['db'] {
   return platform().db;
@@ -128,6 +101,9 @@ export async function getConversations(workspacePath: string | null): Promise<DB
 
 export async function getConversationHistory(): Promise<DBConversation[]> {
   const sqlite = platform().db;
+  const savedDrafts = isDesktopRuntime()
+    ? 'OR EXISTS (SELECT 1 FROM chat_composer_drafts d WHERE d.conversation_id = c.id)'
+    : '';
 
   return sqlite.select<DBConversation[]>(
     `SELECT c.*
@@ -136,7 +112,7 @@ export async function getConversationHistory(): Promise<DBConversation[]> {
         SELECT 1
           FROM messages m
          WHERE m.conversation_id = c.id
-      )
+      ) ${savedDrafts}
       ORDER BY c.pinned DESC, c.updated_at DESC`
   );
 }
@@ -211,6 +187,9 @@ export async function toggleConversationPinnedWithResult(
   id: string
 ): Promise<ConversationRowWriteResult & { pinned: boolean }> {
   const sqlite = platform().db;
+  if (typeof sqlite.toggleConversationPinned === 'function') {
+    return sqlite.toggleConversationPinned(id);
+  }
   const rows = await sqlite.select<{ pinned: number }[]>(
     `SELECT pinned FROM conversations WHERE id = ?`,
     [id]
@@ -233,6 +212,10 @@ export async function toggleConversationPinned(id: string): Promise<boolean> {
 
 export async function addMessage(message: DBMessage): Promise<void> {
   const sqlite = platform().db;
+  if (typeof sqlite.addMessage === 'function') {
+    await sqlite.addMessage(message);
+    return;
+  }
   await sqlite.execute(
     `INSERT INTO messages (id, conversation_id, turn_id, role, content, tool_name, tool_call_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [
@@ -335,6 +318,10 @@ export async function setMessageReferences(
   referenceIds: string[]
 ): Promise<void> {
   const sqlite = platform().db;
+  if (typeof sqlite.setMessageReferences === 'function') {
+    await sqlite.setMessageReferences(messageId, referenceIds);
+    return;
+  }
   await sqlite.execute(`DELETE FROM message_references WHERE message_id = ?`, [messageId]);
   for (let i = 0; i < referenceIds.length; i++) {
     await sqlite.execute(

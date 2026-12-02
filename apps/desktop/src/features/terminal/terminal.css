@@ -1,50 +1,5 @@
 @import './terminal-theme.css';
 
-.dnaforge-terminal-workspace {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  height: 100%;
-  color: hsl(var(--color-fg));
-  background: hsl(var(--color-bg));
-}
-.dnaforge-terminal-workspace > aside {
-  width: 260px;
-  max-width: 36%;
-  min-width: 180px;
-  flex-shrink: 0;
-  display: flex;
-  overflow: hidden;
-  background: hsl(var(--color-bg-subtle));
-  border-right: 1px solid hsl(var(--color-border));
-}
-.dnaforge-terminal-workspace-main {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-.dnaforge-terminal-workspace-empty {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  color: hsl(var(--color-fg-muted));
-  font-size: 13px;
-}
-.dnaforge-terminal-workspace-empty button {
-  padding: 6px 12px;
-  border: 1px solid hsl(var(--color-border));
-  border-radius: var(--radius-sm);
-}
-
-.dnaforge-terminal-parent {
-  position: relative;
-  min-width: 0;
-}
 .dnaforge-terminal-dock {
   position: relative;
   border-top: 1px solid var(--terminal-border);
@@ -58,29 +13,8 @@
 .dnaforge-terminal-dock[data-open='true'] {
   container-type: inline-size;
 }
-.dnaforge-terminal-dock[data-open='true'][data-presentation='workspace'] {
-  position: absolute;
-  inset: 16px;
-  z-index: 40;
-  border: 1px solid var(--terminal-border);
-  border-radius: 16px;
-  box-shadow:
-    0 20px 64px #11111b30,
-    0 2px 6px #11111b12,
-    inset 0 1px 0 #ffffff08;
-}
-.dnaforge-terminal-dock[data-open='true'][data-presentation='workspace'][data-maximized='true'] {
-  inset: 0;
-  border-radius: 0;
-}
-.dnaforge-terminal-dock[data-open='false'] {
-  position: absolute;
-  bottom: 16px;
-  right: 20px;
-  z-index: 40;
-  border: 1px solid var(--terminal-border);
-  border-radius: 12px;
-  box-shadow: 0 4px 14px #0002;
+.dnaforge-terminal-dock[data-presentation='window'] {
+  flex: 1;
 }
 .dnaforge-terminal-window {
   height: 100vh;
@@ -102,9 +36,6 @@
   padding: 2px 6px;
   border-radius: 3px;
 }
-.dnaforge-terminal-toolbar button:hover {
-  background: #8883;
-}
 .dnaforge-terminal-toolbar button:disabled {
   opacity: 0.45;
 }
@@ -124,6 +55,7 @@
   gap: 4px;
 }
 .dnaforge-terminal-content {
+  display: flex;
   flex-direction: column-reverse;
   flex: 1;
   min-height: 0;
@@ -331,31 +263,10 @@
   overflow-x: auto;
   scrollbar-width: none;
 }
-.dnaforge-terminal-new-tab {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.dnaforge-terminal-tabs > [data-terminal-action='new-shell'] {
   flex: 0 0 24px;
   width: 24px;
   height: 24px;
-  padding: 5px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: hsl(var(--color-fg-muted));
-  cursor: pointer;
-}
-.dnaforge-terminal-new-tab:hover {
-  background: hsl(var(--color-bg-muted));
-  color: hsl(var(--color-fg));
-}
-.dnaforge-terminal-new-tab:focus-visible {
-  outline: 2px solid hsl(var(--color-accent) / 0.55);
-  outline-offset: -1px;
-}
-.dnaforge-terminal-new-tab:disabled {
-  opacity: 0.45;
-  cursor: default;
 }
 .dnaforge-terminal-tab-row {
   display: flex;
@@ -368,9 +279,6 @@
     background 120ms ease,
     color 120ms ease;
 }
-.dnaforge-terminal-tab-row:hover {
-  background: hsl(var(--color-bg-muted));
-}
 .dnaforge-terminal-tab-row:has([aria-selected='true']) {
   background: hsl(var(--color-accent) / 0.1);
   color: hsl(var(--color-fg));
@@ -381,9 +289,6 @@
 }
 .dnaforge-terminal-tab-row [role='tab']:focus-visible {
   outline: none;
-}
-.dnaforge-terminal-tab-row > button:last-child:hover {
-  background: hsl(var(--color-fg) / 0.1);
 }
 .dnaforge-terminal-tab-row > button:last-child {
   opacity: 0;
@@ -466,29 +371,16 @@
   cursor: pointer;
   list-style: none;
 }
-.dnaforge-terminal-primary-actions > .dnaforge-terminal-new-app-tab {
+.dnaforge-terminal-primary-actions > [data-terminal-action='new-tab'] {
   width: auto;
-  gap: 5px;
-  padding: 4px 7px;
-  white-space: nowrap;
-  font-size: 11px;
 }
 .dnaforge-terminal-actions > button::-webkit-details-marker {
   display: none;
-}
-.dnaforge-terminal-actions > button:hover {
-  background: #8883;
-}
-.dnaforge-terminal-options {
-  width: 256px;
-  font-family: var(--font-sans);
-  font-size: 12px;
 }
 .dnaforge-terminal-action-menu {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px;
   color: hsl(var(--color-fg));
 }
 .dnaforge-terminal-action-menu label {
@@ -496,9 +388,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.dnaforge-terminal-action-menu button:disabled {
-  opacity: 0.45;
 }
 .dnaforge-terminal-layout-control {
   display: flex;
@@ -513,33 +402,7 @@
   max-width: 140px;
   color: hsl(var(--color-fg));
 }
-.dnaforge-terminal-action-menu > button {
-  text-align: left;
-  padding: 7px 10px;
-}
-.dnaforge-terminal-action-menu select {
-  margin: 4px 0;
-  padding: 6px;
-  color: inherit;
-  background: hsl(var(--color-bg));
-}
-.dnaforge-terminal-action-menu option {
-  background: hsl(var(--color-bg));
-  color: hsl(var(--color-fg));
-}
-.dnaforge-terminal-dock[data-open='false'] .dnaforge-terminal-header {
-  min-height: 38px;
-  padding: 4px 10px;
-  gap: 8px;
-}
-.dnaforge-terminal-session-count {
-  color: var(--terminal-muted);
-  font-size: 11px;
-}
 @media (max-width: 700px) {
-  .dnaforge-terminal-dock[data-open='true'][data-presentation='workspace'] {
-    inset: 6px;
-  }
   .dnaforge-terminal-location {
     display: none;
   }
@@ -561,15 +424,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.dnaforge-terminal-resizer {
-  height: 4px;
-  cursor: row-resize;
-  flex-shrink: 0;
-  touch-action: none;
-}
-.dnaforge-terminal-resizer:hover {
-  background: #6488dd;
-}
 .dnaforge-terminal-error {
   color: #df6d6d;
   padding: 4px 10px;
@@ -579,9 +433,6 @@
   margin-left: 8px;
 }
 
-.dnaforge-terminal-parent:has(> .dnaforge-terminal-dock[data-maximized='true']) > main {
-  display: none;
-}
 .dnaforge-terminal-pane[data-drop-active] {
   outline: 2px solid var(--accent, #6488dd);
 }
@@ -632,30 +483,6 @@
 }
 .dnaforge-terminal-history [aria-selected='true'] {
   background: #6488dd33;
-}
-.dnaforge-terminal-context-menu {
-  position: fixed;
-  z-index: 1000;
-  display: flex;
-  flex-direction: column;
-  min-width: 220px;
-  max-height: calc(100vh - 12px);
-  overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--border, #8885);
-  border-radius: 6px;
-  box-shadow: 0 4px 20px #0005;
-}
-.dnaforge-terminal-context-menu button {
-  text-align: left;
-  padding: 5px 10px;
-}
-.dnaforge-terminal-context-menu button:hover,
-.dnaforge-terminal-context-menu button:focus-visible {
-  background: #8883;
-}
-.dnaforge-terminal-context-menu button:disabled {
-  opacity: 0.4;
 }
 .dnaforge-terminal-output-view {
   width: min(900px, 90vw);
@@ -739,22 +566,10 @@
     color var(--duration-fast) var(--ease-out),
     background var(--duration-fast) var(--ease-out);
 }
-.dnaforge-terminal-primary-actions > button:hover,
-.dnaforge-terminal-actions > button:hover {
-  background: hsl(var(--color-bg-muted));
-  color: hsl(var(--color-fg));
-}
 .dnaforge-terminal-primary-actions > button:focus-visible,
 .dnaforge-terminal-actions > button:focus-visible {
   outline: 2px solid hsl(var(--color-accent) / 0.55);
   outline-offset: 1px;
-}
-.dnaforge-terminal-options {
-  background: hsl(var(--color-bg));
-  color: hsl(var(--color-fg));
-}
-.dnaforge-terminal-action-menu > button:hover {
-  background: hsl(var(--color-bg-muted));
 }
 .dnaforge-terminal-command-decoration button[data-status='success'] {
   color: hsl(var(--color-success));
@@ -772,13 +587,6 @@
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
 }
-.dnaforge-terminal-dock[data-presentation='editor']
-  .dnaforge-terminal-primary-actions
-  > button[hidden],
-.dnaforge-terminal-dock[data-presentation='editor'] .dnaforge-terminal-session-count {
-  display: none;
-}
-
 .dnaforge-terminal-dock[data-presentation='editor'][data-session-layout='sessions']
   .dnaforge-terminal-content {
   flex: 0 0 auto;
@@ -796,21 +604,6 @@
   border-bottom: 1px solid hsl(var(--color-border));
 }
 
-.dnaforge-terminal-dock.dnaforge-terminal-workspace-chrome {
-  position: relative;
-  inset: auto;
-  border: 0;
-  border-radius: 0;
-  box-shadow: none;
-  min-height: 0;
-}
-.dnaforge-terminal-workspace-chrome .dnaforge-terminal-content {
-  flex: 0 0 auto;
-}
-.dnaforge-terminal-workspace-chrome .dnaforge-terminal-groups,
-.dnaforge-terminal-workspace-chrome button[hidden] {
-  display: none;
-}
 .dnaforge-terminal-tab-group {
   display: flex;
   align-items: center;

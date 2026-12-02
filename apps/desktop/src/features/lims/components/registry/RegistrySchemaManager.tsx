@@ -1,3 +1,5 @@
+import { assertLimsAgendaDefinition } from '@waypoint/scientific-artifacts/shared/lims-temporal';
+import { schemaEntityTypeLabel } from '@waypoint/scientific-artifacts/shared/entity-types';
 import {
   toUserMessage,
   userMessage,
@@ -11,11 +13,11 @@ import type {
   LimsFieldDefinition,
   LimsFieldType,
   LimsSchemaDefinitionView,
-} from '../../../../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 import {
   SEQUENCE_INTRINSIC_FIELD_DEFINITIONS,
   isDerivedSequencePropertyField,
-} from '../../../../shared/sequence-entity-schema';
+} from '@waypoint/scientific-artifacts/shared/sequence-entity-schema';
 import { SchemaOriginBadge } from '../../../../shared/components/SchemaOriginBadge';
 import { defineLimsSchema, refineLimsSchema } from '../../operations';
 import type { RegistrySchemaSource } from './registry-schema-library-types';
@@ -45,6 +47,7 @@ const EDITABLE_TYPES: { value: LimsFieldType; label: string }[] = [
   { value: 'number', label: 'Number' },
   { value: 'boolean', label: 'Yes / no' },
   { value: 'date', label: 'Date' },
+  { value: 'datetime', label: 'Date and time' },
   { value: 'enum', label: 'Choice' },
   { value: 'string_array', label: 'Text list' },
   { value: 'record_relationship', label: 'Entity link' },
@@ -57,6 +60,7 @@ const FIELD_TYPE_LABELS: Record<LimsFieldType, string> = {
   boolean: 'Yes / no',
   enum: 'Choice',
   date: 'Date',
+  datetime: 'Date and time',
   dna_sequence: 'DNA sequence',
   rna_sequence: 'RNA sequence',
   protein_sequence: 'Protein sequence',
@@ -155,6 +159,15 @@ function validateDraft(
       return userMessage('guidance.field-keys-must-be-unique-including-inherited-fields');
     }
     keys.add(definition.key);
+    if (definition.agenda) {
+      try {
+        assertLimsAgendaDefinition(definition);
+      } catch {
+        return userMessageWithValues('validation.fieldInvalid', {
+          field: userMessageValue(definition.label + ' project schedule time zone'),
+        });
+      }
+    }
     if (
       definition.type === 'enum' &&
       !definition.enumOptions?.some((option) => option.trim().length > 0)
@@ -250,13 +263,13 @@ export function RegistrySchemaManager({
         .filter(
           ({ schema, source }) =>
             (schemaOrigin === 'all' || schema.builtin === (schemaOrigin === 'default')) &&
-            `${schema.displayName} ${schema.entityKind} ${source.label}`
+            `${schemaEntityTypeLabel(schema)} ${schema.entityKind} ${source.label}`
               .toLocaleLowerCase()
               .includes(schemaSearch.trim().toLocaleLowerCase())
         )
         .sort(
           (left, right) =>
-            left.schema.displayName.localeCompare(right.schema.displayName) ||
+            schemaEntityTypeLabel(left.schema).localeCompare(schemaEntityTypeLabel(right.schema)) ||
             left.source.label.localeCompare(right.source.label)
         ),
     [entries, schemaOrigin, schemaSearch]
@@ -433,10 +446,12 @@ export function RegistrySchemaManager({
                     ? 'page'
                     : undefined
                 }
-                className={`mb-0.5 block w-full rounded px-3 py-2 text-left text-sm ${!creating && selectedEntry?.source.id === source.id && selected?.schemaId === schema.schemaId ? 'bg-accent/10 font-medium text-accent' : 'text-fg hover:bg-bg-muted'}`}
+                className={`mb-0.5 block w-full rounded px-3 py-2 text-left text-sm ${!creating && selectedEntry?.source.id === source.id && selected?.schemaId === schema.schemaId ? 'bg-accent/10 font-medium text-accent' : 'text-fg wp-interactive'}`}
               >
                 <span className="flex min-w-0 items-center gap-2">
-                  <span className="min-w-0 flex-1 break-words">{schema.displayName}</span>
+                  <span className="min-w-0 flex-1 break-words">
+                    {schemaEntityTypeLabel(schema)}
+                  </span>
                   <SchemaOriginBadge builtin={schema.builtin} />
                 </span>
                 <span className="mt-0.5 block break-words text-[11px] font-normal text-fg-muted">
@@ -454,7 +469,7 @@ export function RegistrySchemaManager({
               <div className="mb-4 flex min-h-16 items-start justify-between gap-4">
                 <div className="min-w-0 flex-1">
                   <h3 className="break-words text-xl font-semibold text-fg">
-                    {creating ? 'New schema' : selected?.displayName}
+                    {creating ? 'New schema' : selected && schemaEntityTypeLabel(selected)}
                   </h3>
                   {!creating && selected ? (
                     <div className="mt-1 text-xs text-fg-muted">
@@ -567,7 +582,7 @@ export function RegistrySchemaManager({
                       ).map((option) => (
                         <label
                           key={option.value}
-                          className={`flex cursor-pointer items-center gap-2 rounded border px-3 py-2 text-sm ${visibleDraft.baseKind === option.value ? 'border-accent bg-accent/5 text-accent' : 'border-border text-fg hover:border-fg-muted'}`}
+                          className={`flex cursor-pointer items-center gap-2 rounded border px-3 py-2 text-sm ${visibleDraft.baseKind === option.value ? 'border-accent bg-accent/5 text-accent' : 'border-border text-fg wp-interactive'}`}
                         >
                           <input
                             type="radio"
@@ -779,6 +794,15 @@ function FieldTable({
                           definition: {
                             ...item.definition,
                             type,
+                            agenda:
+                              type === 'date' || type === 'datetime'
+                                ? item.definition.agenda && {
+                                    role: item.definition.agenda.role,
+                                    ...(type === 'date'
+                                      ? { zone: item.definition.agenda.zone ?? '' }
+                                      : {}),
+                                  }
+                                : undefined,
                             enumOptions:
                               type === 'enum' ? (item.definition.enumOptions ?? []) : undefined,
                           },
@@ -827,6 +851,67 @@ function FieldTable({
                   </Button>
                 ) : null}
               </div>
+              {(field.definition.type === 'date' || field.definition.type === 'datetime') &&
+                (editing || field.definition.agenda) && (
+                  <div className="col-span-5 grid gap-2 text-xs sm:grid-cols-2">
+                    <label className="flex flex-col gap-1 font-medium text-fg-muted">
+                      Project schedule
+                      <select
+                        aria-label={field.definition.label + ' project schedule role'}
+                        className="rounded border border-border bg-bg px-2 py-1.5 text-fg"
+                        disabled={!editing || disabled}
+                        value={field.definition.agenda?.role ?? ''}
+                        onChange={(e) => {
+                          const role = e.target.value as
+                            | 'milestone'
+                            | 'deadline'
+                            | 'observation'
+                            | '';
+                          change(index, (item) => ({
+                            ...item,
+                            definition: {
+                              ...item.definition,
+                              agenda: role
+                                ? {
+                                    role,
+                                    ...(item.definition.type === 'date'
+                                      ? { zone: item.definition.agenda?.zone ?? '' }
+                                      : {}),
+                                  }
+                                : undefined,
+                            },
+                          }));
+                        }}
+                      >
+                        <option value="">Do not include</option>
+                        <option value="milestone">Milestone</option>
+                        <option value="deadline">Deadline</option>
+                        <option value="observation">Observation</option>
+                      </select>
+                    </label>
+                    {field.definition.type === 'date' && field.definition.agenda && (
+                      <label className="flex flex-col gap-1 font-medium text-fg-muted">
+                        Date time zone
+                        <TextField
+                          aria-label={field.definition.label + ' project schedule time zone'}
+                          required
+                          disabled={!editing || disabled}
+                          value={field.definition.agenda.zone ?? ''}
+                          placeholder="America/New_York"
+                          onChange={(e) =>
+                            change(index, (item) => ({
+                              ...item,
+                              definition: {
+                                ...item.definition,
+                                agenda: { ...item.definition.agenda!, zone: e.target.value },
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
               {field.definition.type === 'enum' ? (
                 <label className="col-span-5 flex flex-col gap-1 text-xs font-medium text-fg-muted">
                   Choices (one per line)

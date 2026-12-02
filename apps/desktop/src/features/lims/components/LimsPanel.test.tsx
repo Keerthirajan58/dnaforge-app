@@ -1,3 +1,4 @@
+import * as taskPresentation from '../../work/public/work';
 import { userMessage } from '@waypoint/user-messages';
 import { StrictMode } from 'react';
 import { subscribeSettingsEntry } from '../../auth/public/registry-settings';
@@ -34,7 +35,7 @@ import type {
   LimsRegisterEntityInput,
   LimsUpdateEntityInput,
   LimsUndoImportBatchInput,
-} from '../../../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 import { compareRegistrySummaries } from '../../../shared/lims-registry';
 import type { PlatformBridge } from '../../../platform/index';
 import {
@@ -53,9 +54,10 @@ import type {
 } from '../../../shared/org-registry-sync';
 import { deliverWorkspaceDisplay } from '../../../services/workspace-display-participants';
 import { useLimsImportLaunchStore } from '../lims-import-launch-store';
+import { resetLimsImportServiceForTests } from '../lims-import-service';
 import { useLimsOverlayStore } from '../lims-overlay-store';
 import { subscribeRegistryOpen } from '../../../shared/registry-events';
-import type { ResolvedSequenceDocument } from '../../sequence/public/sequence-document-repository';
+import type { ResolvedSequenceDocument } from '../../sequence/sequence-document-repository';
 import type { ImportDoorKind } from './LimsImportWizard';
 
 vi.mock('../../../main/auth/session-store', () => ({
@@ -84,6 +86,7 @@ const mocks = vi.hoisted(() => {
       | ((input: { entityId: string }) => Promise<LimsEntityHistoryEntry[]>),
     focusedSequencePath: null as string | null,
     sequenceDocument: null as ResolvedSequenceDocument | null,
+    confirmDialog: vi.fn(async () => true),
     dialogOpen: vi.fn(async () => null as string | string[] | null),
     readTextFile: vi.fn<(path: string) => Promise<string>>(async () => ''),
     readFile: vi.fn(async () => new Uint8Array()),
@@ -264,9 +267,9 @@ const ops = (): PlatformBridge['lims'] => {
   if (!mocks.bridge) throw new Error('mocks.bridge not initialized — set in beforeEach');
   return mocks.bridge;
 };
-vi.mock('../../sequence/public/sequence-document-repository', async (importOriginal) => {
+vi.mock('../../sequence/sequence-document-repository', async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import('../../sequence/public/sequence-document-repository')>();
+    await importOriginal<typeof import('../../sequence/sequence-document-repository')>();
   return {
     ...actual,
     resolveSequenceDocumentById: (documentId: string, roots: readonly string[]) =>
@@ -339,6 +342,10 @@ vi.mock('../../canvas', () => ({
         : {},
     })
   ),
+}));
+
+vi.mock('../../../components/confirm-dialog-store', () => ({
+  confirmDialog: (...args: unknown[]) => mocks.confirmDialog(...args),
 }));
 
 vi.mock('../../../db', () => ({
@@ -567,6 +574,8 @@ describe('LIMS panel workflows', () => {
     mocks.queryRegistryOverride = null;
     mocks.historyOverride = null;
     vi.clearAllMocks();
+    resetLimsImportServiceForTests();
+    mocks.confirmDialog.mockResolvedValue(true);
     useAuthStore.setState({ state: { status: 'signed-out' } });
     mocks.getOrganizationRegistryRecordDetails.mockReset();
     mocks.getOrganizationRegistry.mockReset();
@@ -619,6 +628,7 @@ describe('LIMS panel workflows', () => {
       await mocks.importReview?.settle();
     });
     cleanup();
+    resetLimsImportServiceForTests();
     unsubscribeRegistryOpen?.();
     unsubscribeRegistryOpen = undefined;
     const maybeMockedConfirm = window.confirm as typeof window.confirm & {
@@ -634,6 +644,22 @@ describe('LIMS panel workflows', () => {
     if (mocks.reviewProfileDirectory)
       rmSync(mocks.reviewProfileDirectory, { recursive: true, force: true });
     mocks.reviewProfileDirectory = null;
+  });
+
+  it('drops the selected preview when the current query excludes its entity', async () => {
+    const entity = await mocks.bridge!.registerEntity({ kind: 'strain', name: 'Excluded preview target', fields: {} });
+    render(<LimsPanel />);
+    await screen.findByTestId(`lims-registry-compact-row-${entity.id}`);
+    fireEvent.click(screen.getByRole('button', { name: `Show details for ${entity.name}` }));
+    expect(await screen.findByTestId('lims-registry-preview')).toHaveAttribute('data-entity-id', entity.id);
+    const observed: LimsQueryRegistrySummariesInput[] = [];
+    mocks.queryRegistryOverride = async (input = {}) => {
+      observed.push(input);
+      return mocks.bridge!.queryRegistrySummaries(input);
+    };
+    fireEvent.change(screen.getByTestId('lims-registry-search'), { target: { value: 'does-not-match-any-record' } });
+    await waitFor(() => expect(observed.some((input) => input.search === 'does-not-match-any-record')).toBe(true));
+    await waitFor(() => expect(screen.queryByTestId('lims-registry-preview')).toBeNull());
   });
 
   it('joins a notebook reference disposition only after the intended Registry preview renders', async () => {
@@ -921,7 +947,7 @@ describe('LIMS panel workflows', () => {
       expect(screen.queryByTestId(`lims-registry-compact-row-${third.id}`)).toBeNull()
     );
     expect(screen.getByTestId(`lims-registry-compact-row-${second.id}`)).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Schema', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Entity type', exact: true }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'DNA Oligo', exact: true }));
     await waitFor(() =>
       expect(screen.queryByTestId(`lims-registry-compact-row-${second.id}`)).toBeNull()
@@ -947,7 +973,7 @@ describe('LIMS panel workflows', () => {
     expect(screen.getByTestId(`lims-registry-row-${first.id}`)).toBeVisible();
     expect(screen.queryByTestId(`lims-registry-row-${second.id}`)).toBeNull();
     expect(screen.queryByTestId(`lims-registry-row-${third.id}`)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Remove Schema: DNA Oligo' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Entity type: DNA Oligo' }));
     await screen.findByTestId(`lims-registry-row-${second.id}`);
     expect(screen.queryByTestId(`lims-registry-row-${third.id}`)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
@@ -2131,7 +2157,25 @@ describe('LIMS panel workflows', () => {
       .find((row) => row.getAttribute('data-entry-path') === destinationDir);
     if (!destinationRow) throw new Error('nested destination row did not render');
     fireEvent.click(destinationRow);
-    fireEvent.click(await screen.findByTestId('lims-import-apply'));
+    let finishImport: () => void = () => {};
+    const importFinished = new Promise<void>((resolve) => {
+      finishImport = resolve;
+    });
+    const unsubscribe = mocks.importReview!.onChanged((event) => {
+      if (
+        event.workspaceRoot === workspaceRoot &&
+        (event.phase === 'applied' || event.phase === 'partial' || event.phase === 'failed')
+      )
+        finishImport();
+    });
+    try {
+      fireEvent.click(await screen.findByTestId('lims-import-apply'));
+      await act(async () => {
+        await importFinished;
+      });
+    } finally {
+      unsubscribe();
+    }
 
     await waitFor(() => expect(mocks.recordImportedPrimers).toHaveBeenCalledTimes(1));
     const [plan, destination] = mocks.recordImportedPrimers.mock.calls[0];
@@ -2318,7 +2362,7 @@ describe('LIMS panel workflows', () => {
     const bytes = readFileSync(path, 'utf8');
     await ops().updateEntity({ id: strain.id, name: 'Edited after import' });
     const undo = vi.spyOn(ops(), 'undoImportBatch');
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    mocks.confirmDialog.mockResolvedValueOnce(true);
 
     fireEvent.click(await screen.findByTestId('lims-undo-last-import'));
 
@@ -2644,12 +2688,17 @@ describe('LIMS panel workflows', () => {
     const defaultRegister = nativeSequenceImport.registerImportedSequenceFromContent;
     const registration = vi.spyOn(nativeSequenceImport, 'registerImportedSequenceFromContent');
     restoreNativeRegistration = () => registration.mockRestore();
+    const registrationSettled = Promise.withResolvers<void>();
     registration.mockImplementationOnce(async (...args) => {
-      const result = await defaultRegister(...args);
-      mocks.queryRegistryOverride = async () => {
-        throw new Error('simulated registry refresh outage');
-      };
-      return result;
+      try {
+        const result = await defaultRegister(...args);
+        mocks.queryRegistryOverride = async () => {
+          throw new Error('simulated registry refresh outage');
+        };
+        return result;
+      } finally {
+        registrationSettled.resolve();
+      }
     });
 
     const fixturePath = resolve(
@@ -2684,6 +2733,7 @@ describe('LIMS panel workflows', () => {
       'Previous destination'
     );
     fireEvent.click(await screen.findByTestId('lims-import-apply'));
+    await act(() => registrationSettled.promise);
 
     const errorText = await screen.findByText(userMessage('registry.refreshFailed'));
     const bar = errorText.closest('div');
@@ -3011,6 +3061,94 @@ describe('LIMS panel workflows', () => {
     );
   });
 
+  it('passes a schema date filter and sort through the paginated Registry query', async () => {
+    const schemas = await mocks.bridge!.listSchemas();
+    const plasmid = schemas.find((candidate) => candidate.entityKind === 'plasmid')!;
+    vi.spyOn(mocks.bridge!, 'listSchemas').mockResolvedValue(
+      schemas.map((schema) =>
+        schema === plasmid
+          ? {
+              ...schema,
+              fields: [...schema.fields, { key: 'reviewBy', label: 'Review by', type: 'date' }],
+            }
+          : schema
+      )
+    );
+    const queries = vi.fn(async (input: LimsQueryRegistrySummariesInput = {}) =>
+      mocks.bridge!.queryRegistrySummaries(input)
+    );
+    mocks.queryRegistryOverride = queries;
+    render(<LimsPanel />);
+    loadDemo();
+    await screen.findByText('Demo argF deletion strain');
+    await expandRegistry();
+    fireEvent.click(await screen.findByTestId('lims-registry-filter-toggle-kind'));
+    fireEvent.click(await screen.findByTestId('lims-registry-filter-option-kind-plasmid'));
+    fireEvent.click(await screen.findByTestId('lims-registry-filter-toggle-field:reviewBy'));
+    fireEvent.change(screen.getByLabelText('Filter condition for Review by'), {
+      target: { value: 'before' },
+    });
+    fireEvent.change(screen.getByLabelText('Filter value for Review by'), {
+      target: { value: '2027-04-30' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply', exact: true }));
+    fireEvent.click(await screen.findByTestId('lims-registry-sort-field:reviewBy'));
+    await waitFor(() =>
+      expect(queries).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dateFilters: [
+            {
+              schemaId: plasmid.schemaId,
+              fieldKey: 'reviewBy',
+              mode: 'before',
+              value: '2027-04-30',
+            },
+          ],
+          dateSort: { schemaId: plasmid.schemaId, fieldKey: 'reviewBy', direction: 'asc' },
+          offset: 0,
+        })
+      )
+    );
+  });
+
+  it('links one task to the stable selected record identities after Registry sorting', async () => {
+    const open = vi.spyOn(taskPresentation, 'createWorkTask').mockReturnValue(true);
+    try {
+      mocks.queryRegistryOverride = async (input = {}) => {
+        const result = await mocks.bridge!.queryRegistrySummaries(input);
+        return {
+          ...result,
+          summaries: result.summaries.map((row) => ({ ...row, workspaceId: 4 })),
+        };
+      };
+      render(<LimsPanel />);
+      loadDemo();
+      await screen.findByText('Demo argF deletion strain');
+      await expandRegistry();
+      fireEvent.click(await screen.findByRole('button', { name: 'Select records' }));
+      const select = screen.getAllByRole('checkbox', { name: /^Select / }).slice(0, 2);
+      const ids = select.map((box) =>
+        box
+          .closest('[data-testid^="lims-registry-row-"]')!
+          .getAttribute('data-testid')!
+          .slice('lims-registry-row-'.length)
+      );
+      expect(ids).toHaveLength(2);
+      for (const box of select) {
+        fireEvent.click(box);
+        await waitFor(() => expect(box).toBeChecked());
+      }
+      fireEvent.click(screen.getByTestId('lims-registry-sort-name'));
+      fireEvent.click(screen.getByRole('button', { name: 'Create linked task' }));
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(open).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceId: 4, subjectIds: ids })
+      );
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it('uses the selected schema definition for table fields instead of a global Organism column', async () => {
     await mocks.bridge!.registerEntity({
       id: 'org-mg1655',
@@ -3129,7 +3267,7 @@ describe('LIMS panel workflows', () => {
     await expandRegistry();
 
     expect(screen.getByTestId('lims-registry-sort-registryId')).toBeInTheDocument();
-    expect(screen.getByTestId('lims-registry-sort-kind')).toHaveTextContent('Schema');
+    expect(screen.getByTestId('lims-registry-sort-kind')).toHaveTextContent('Entity type');
 
     const registryIdCell = screen.getByTestId(
       'lims-registry-registry-id-demo-dna509-plasmid-puc19'
@@ -3163,7 +3301,7 @@ describe('LIMS panel workflows', () => {
   });
 
   it('does not discard a modified import plan on Escape or Cancel without confirmation', async () => {
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    mocks.confirmDialog.mockResolvedValue(false);
     await mocks.bridge!.registerEntity({
       kind: 'plasmid',
       name: 'pUC19',
@@ -3192,18 +3330,43 @@ describe('LIMS panel workflows', () => {
     );
 
     fireEvent.keyDown(screen.getByTestId('lims-import-plan-overlay'), { key: 'Escape' });
-    expect(confirm).toHaveBeenCalledWith('Discard changes to this import plan?');
+    await waitFor(() =>
+      expect(mocks.confirmDialog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: userMessage('dialog.discard-changes-to-this-import-plan'),
+        })
+      )
+    );
     expect(screen.getByTestId('lims-import-plan-overlay')).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('lims-import-cancel'));
+    await waitFor(() => expect(mocks.confirmDialog).toHaveBeenCalledTimes(2));
     expect(screen.getByTestId('lims-import-plan-overlay')).toBeInTheDocument();
 
-    confirm.mockReturnValue(true);
+    mocks.confirmDialog.mockResolvedValueOnce(true);
     fireEvent.click(screen.getByTestId('lims-import-cancel'));
     await waitFor(() =>
       expect(screen.queryByTestId('lims-import-plan-overlay')).not.toBeInTheDocument()
     );
     expect(screen.getByTestId('lims-registry-overlay')).toBeInTheDocument();
+  });
+
+  it('keeps an active import review and in-flight import alive across LimsPanel unmount and remount', async () => {
+    const view = render(<LimsPanel />);
+    const csv = 'Strain,Genotype\nPersisted across view switch,delta-lacZ';
+    const file = new File([csv], 'persisted-strains.csv', { type: 'text/csv' });
+    Object.defineProperty(file, 'text', { value: async () => csv });
+
+    await importFileViaWizard('strain', file);
+    await screen.findByTestId('lims-import-plan-overlay');
+
+    view.unmount();
+
+    render(<LimsPanel />);
+    expect(await screen.findByTestId('lims-import-plan-overlay')).toBeInTheDocument();
+    await applyImportUnit();
+    await waitFor(() => expect(importEventNames()).toEqual(['import_started', 'import_completed']));
+    expect(await screen.findByTestId('lims-undo-last-import')).toBeInTheDocument();
   });
 
   it('streams additional registry rows on scroll instead of capping the first page', async () => {

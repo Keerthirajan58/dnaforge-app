@@ -6,11 +6,11 @@ import type {
   MolecularAllele,
   MolecularComparison,
 } from './utils/molecularViewSchema';
-import type { ProteinIdentityLedger } from '../../../structure-drawer/public/api/protein-identity';
+import type { ProteinIdentityLedger } from '../../../structure-drawer/api/protein-identity';
 import type { SavedSelectionPolymerRevision } from '@waypoint/workspace-editor';
-import type { StructureLinkResidueTarget } from '../../../structure-drawer/public/state/use-structure-link-registry';
-import type { StructureViewHandoffDescriptor } from '../../../structure-drawer/public/state/structure-view-handoff';
-import type { MolecularView } from '../../../../shared/molecular-view';
+import type { StructureLinkResidueTarget } from '../../../structure-drawer/state/use-structure-link-registry';
+import type { StructureViewHandoffDescriptor } from '../../../structure-drawer/state/structure-view-handoff';
+import type { MolecularView, PinnedMolecularAsset } from '../../../../shared/molecular-view';
 
 import type { Legend } from 'molstar/lib/mol-util/legend';
 
@@ -673,14 +673,7 @@ export interface Structure3dAttrs {
 
   molecularViewSnapshot?: MolecularView;
 
-  molViewSpecAssets?: Array<{
-    name: string;
-    label: string;
-    format: 'pdb' | 'cif';
-    text: string;
-    sha256: string;
-    sourceReferenceId: string;
-  }>;
+  molViewSpecAssets?: PinnedMolecularAsset[];
 
   molViewSpecPrimarySourceReferenceId?: string;
 

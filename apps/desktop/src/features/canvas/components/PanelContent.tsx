@@ -16,37 +16,39 @@ import { StructureInspectionTab } from '../../structure-drawer/public/components
 import { debugLog } from '../../../utils/debug-log';
 import type { Tab } from '../types';
 import { resolveTabEditor } from '../tab-editor';
+import { classifyTabSession } from '../tab-document-session';
 import { isLegacyChatConversationId, useCanvasStore } from '../store';
-import { useChatStore } from '../../ai/public/hooks/useChat';
+import { useChatStore } from '../../ai/hooks/useChat';
 import { useFileContent } from '../../../hooks/useFileContent';
 import {
   LegacyFastaSequencePackageNotice,
   LooseSequencePackageNotice,
-} from '../../sequence/public/components/LooseSequencePackageNotice';
+} from '../../sequence/components/LooseSequencePackageNotice';
 import { useWorkspace } from '../../../hooks/useWorkspace';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
-import { SequenceTab } from '../../sequence/public/components/SequenceTab';
-import { SequenceErrorBoundary } from '../../sequence/public/components/SequenceErrorBoundary';
-import { IndexedGenomeTab } from '../../sequence/public/components/IndexedGenomeTab';
+import { SequenceTab } from '../../sequence/components/SequenceTab';
+import { SequenceErrorBoundary } from '../../sequence/components/SequenceErrorBoundary';
+import { IndexedGenomeTab } from '../../sequence/components/IndexedGenomeTab';
 import { PageEditor } from '../../page/public';
-import { TablePanel } from '../../page/public/embeds/table/components/TablePanel';
+import { TablePanel } from '../../page/embeds/table/components/TablePanel';
 import { TextViewerTab } from '../../../components/TextViewerTab';
 import { TabularFileViewerTab } from '../../../components/TabularFileViewerTab';
 import { ImageViewerTab } from '../../../components/ImageViewerTab';
-import { PdfTab } from '../../pdf/public/PdfTab';
+import { PdfTab } from '../../pdf/PdfTab';
 import { HtmlViewerTab } from '../../../components/HtmlViewerTab';
-import { ScientificDocumentTab } from '../../scientific-document/public/ScientificDocumentTab';
+import { ScientificDocumentTab } from '../../scientific-document/ScientificDocumentTab';
 import { FullChatView } from '../../../components/FullChatView';
-import { DesignTab } from '../../design/public/components/DesignTab';
+import { DesignTab } from '../../assembly-panel/components/DesignTab';
 import { AssemblyPanelContent } from '../../assembly-panel';
 import { TabErrorBoundary } from './TabErrorBoundary';
 import { LoadingTab, DeferredSequenceTab, MissingFileTab, ErrorFileTab } from './load-states';
 import { platform } from '../../../platform';
 import { isTabularDataFile } from '../../../utils/fileTypes';
-import { StructureFileTabContent } from '../../structure-files/public/StructureFileTabContent';
-import { ProteinSequenceTab } from '../../proteins/public/components/ProteinSequenceTab';
-import { ProteinCreationTab } from '../../proteins/public/components/ProteinCreationTab';
-import { PrimerCreationTab } from '../../primers/public/components/PrimerCreationTab';
+import { StructureFileTabContent } from '../../structure-files/StructureFileTabContent';
+import { ProteinSequenceTab } from '../../proteins/components/ProteinSequenceTab';
+import { ProteinCreationTab } from '../../proteins/components/ProteinCreationTab';
+import { PrimerCreationTab } from '../../primers/components/PrimerCreationTab';
+import '../../assembly/components/PrimerAssemblyUses';
 import { EntityRecordTab } from '../../lims/public/EntityRecordTab';
 import {
   fileBackedTabPath,
@@ -57,11 +59,11 @@ import {
 import { resolveFilePathWithFallback } from '../../../hooks/resolveFilePath';
 import { resolveChatWorkspacePath } from './chat-workspace';
 import { useChatPortalScrollAnchor } from '../hooks/useChatPortalScrollAnchor';
-import type { AssistantHostId } from '../../ai/public/assistant-hosts';
+import type { AssistantHostId } from '../../ai/assistant-hosts';
 import {
   resolveSequenceDocument,
   type ResolvedSequenceDocument,
-} from '../../sequence/public/sequence-document-repository';
+} from '../../sequence/sequence-document-repository';
 import { isHostedBrowserRuntime } from '../../../utils/environment';
 import {
   commitReadableContent,
@@ -74,6 +76,12 @@ import { LegacyMigrationFastaTab } from './LegacyMigrationFastaTab';
 import { FastaKindReadStatus } from '../../../components/FastaKindReadStatus';
 import { sequencePresentation } from '../../../shared/sequence-presentation';
 import { EntityDetailsDrawer } from '../../entity-details/public/EntityDetails';
+
+const SourceFileViewer = lazy(() =>
+  import('../../external-preview/SourceFileViewer').then((module) => ({
+    default: module.SourceFileViewer,
+  }))
+);
 
 const [adjacencyGraphModule] = Object.values(
   import.meta.glob<{ AdjacencyGraphWizard: ComponentType }>(
@@ -157,7 +165,12 @@ function SequenceDocumentTabContent({ tab }: { tab: Tab }) {
     let cancelled = false;
     if (!ref) return;
     setState((current) => (current.status === 'ready' ? current : { status: 'loading' }));
-    void resolveSequenceDocument(ref)
+    const opening = tab.quickLookSource
+      ? import('../../external-preview/restore-quick-look-sequence').then(
+          ({ restoreQuickLookSequence }) => restoreQuickLookSequence(tab)
+        )
+      : resolveSequenceDocument(ref);
+    void opening
       .catch(async (error: unknown) => {
         if (!isHostedBrowserRuntime()) throw error;
         const { resolveHostedTabDocument } = await import('../../../hosted/hydrate-session');
@@ -183,6 +196,7 @@ function SequenceDocumentTabContent({ tab }: { tab: Tab }) {
         ({ resolved, authority }) => {
           if (cancelled) return;
           setState({ status: 'ready', document: resolved, authority });
+          if (tab.quickLookSource) return;
           if (resolved.name && resolved.name !== labelHintRef.current) {
             useCanvasStore.getState().updateTabByEntityId(tab.entityId, { label: resolved.name });
           }
@@ -190,8 +204,8 @@ function SequenceDocumentTabContent({ tab }: { tab: Tab }) {
             tab.entityId !== resolved.documentId ||
             JSON.stringify(ref) !== JSON.stringify(resolved.ref)
           ) {
-            useCanvasStore.getState().updateTabByEntityId(tab.entityId, {
-              entityId: resolved.documentId,
+            useCanvasStore.getState().retargetTabsByEntityId(tab.entityId, {
+              type: 'sequence',
               sequenceDocument: resolved.ref,
             });
           }
@@ -200,7 +214,9 @@ function SequenceDocumentTabContent({ tab }: { tab: Tab }) {
           if (!cancelled) {
             setState({
               status: 'error',
-              message: toUserMessage(error, 'failure.the-sequence-document-could-not-open'),
+              message: tab.quickLookSource
+                ? 'This preview package could not be restored. Reopen the original file from File → Open.'
+                : toUserMessage(error, 'failure.the-sequence-document-could-not-open'),
             });
           }
         }
@@ -208,14 +224,19 @@ function SequenceDocumentTabContent({ tab }: { tab: Tab }) {
     return () => {
       cancelled = true;
     };
-  }, [ref, tab.entityId, tab.sourceFileName, hostedRetryKey]);
+  }, [
+    ref,
+    tab.entityId,
+    tab.sourceFileName,
+    tab.quickLookSource,
+    tab.previewReceipt,
+    hostedRetryKey,
+  ]);
 
   if (!ref || state.status === 'error') {
     return (
       <div className="h-full flex items-center justify-center p-6 text-sm text-fg-muted">
-        {state.status === 'error'
-          ? toUserMessage(state.message, 'operation.failed')
-          : 'The sequence document reference is missing.'}
+        {state.status === 'error' ? state.message : 'The sequence document reference is missing.'}
       </div>
     );
   }
@@ -422,10 +443,14 @@ function PanelContentInternal({
     const found = useCanvasStore.getState().findTab('chat', tab.entityId);
     if (!found || found.tabId !== tab.id) return;
 
-    useCanvasStore.getState().updateTab(found.panelId, found.tabId, {
-      entityId: replacementConversationId,
-      label: tab.label || 'New Chat',
-    });
+    useCanvasStore
+      .getState()
+      .retargetTab(
+        found.panelId,
+        found.tabId,
+        { type: 'chat', entityId: replacementConversationId },
+        { label: tab.label || 'New Chat' }
+      );
   }, [currentConversationId, tab]);
 
   useEffect(() => {
@@ -459,12 +484,16 @@ function PanelContentInternal({
         .conversations.find((conversation) => conversation.id === nextConversationId)
         ?.title.trim();
 
-      updateTab(panelId, tab.id, {
-        entityId: nextConversationId,
-        ...(nextTitle ? { label: nextTitle } : {}),
-      });
+      useCanvasStore
+        .getState()
+        .retargetTab(
+          panelId,
+          tab.id,
+          { type: 'chat', entityId: nextConversationId },
+          { ...(nextTitle ? { label: nextTitle } : {}) }
+        );
     },
-    [panelId, tab, updateTab]
+    [panelId, tab]
   );
 
   const retryStat = useCallback(async (currentTab: Tab) => {
@@ -499,7 +528,7 @@ function PanelContentInternal({
         currentTab.initialStructureAttrs?.sourceId;
       if (!filePath) return;
       const found = findTab(currentTab.type, currentTab.entityId);
-      const { openStructureFile } = await import('../../document-opening/public/compat');
+      const { openStructureFile } = await import('../../document-opening/compat');
       const nextTabId = await openStructureFile({
         filePath,
         label: currentTab.label,
@@ -534,6 +563,16 @@ function PanelContentInternal({
     if (found) closeTab(found.panelId, found.tabId);
   };
 
+  if (tab.sourceFileView) {
+    return (
+      <TabErrorBoundary key={tab.id} label={tab.label} onClose={handleClose}>
+        <Suspense fallback={<LoadingTab />}>
+          <SourceFileViewer key={tab.entityId} view={tab.sourceFileView} tabId={tab.id} />
+        </Suspense>
+      </TabErrorBoundary>
+    );
+  }
+
   const isFileTab =
     fileBackedTabPath(tab) !== null || (tab.type === 'sequence' && !!tab.sequenceDocument);
   const filePath = fileBackedTabPath(tab);
@@ -552,13 +591,8 @@ function PanelContentInternal({
         </TabErrorBoundary>
       );
     }
-    if (
-      tab.type === 'sequence' &&
-      (tab.indexedGenome ||
-        tab.loadStatus === 'indexed-pending' ||
-        tab.loadStatus === 'indexed' ||
-        tab.loadStatus === 'indexed-error')
-    ) {
+    const session = classifyTabSession(tab);
+    if (session.kind === 'sequence' && session.editor === 'indexed') {
       return (
         <TabErrorBoundary key={tab.id} label={tab.label} onClose={handleClose}>
           <IndexedGenomeTab tab={tab} isActive={isActive} />
@@ -579,7 +613,7 @@ function PanelContentInternal({
                   } else {
                     const found = useCanvasStore.getState().findTab(tab.type, tab.entityId);
                     const { openSequenceDocument } =
-                      await import('../../document-opening/public/compat');
+                      await import('../../document-opening/compat');
                     const strategy = found
                       ? ({ kind: 'panel', panelId: found.panelId } as const)
                       : ({ kind: 'smart' } as const);
@@ -713,7 +747,14 @@ function PanelContentInternal({
             />
           );
         }
-        return <TablePanel key={tab.entityId} tableId={tab.entityId} />;
+        return (
+          <TablePanel
+            key={tab.entityId}
+            tableId={tab.entityId}
+            tableDocument={tab.tableDocument}
+            canvasTabId={tab.id}
+          />
+        );
 
       case 'design':
         return (
@@ -725,7 +766,7 @@ function PanelContentInternal({
               panelId={panelId}
               onExitToSequence={
                 editor.packageOwned
-                  ? () => updateTab(panelId, tab.id, { assemblyEditDesignId: undefined })
+                  ? () => useCanvasStore.getState().setSequenceAssemblyEdit(panelId, tab.id, null)
                   : undefined
               }
             />
@@ -816,7 +857,17 @@ function PanelContentInternal({
 
   return (
     <TabErrorBoundary key={tab.id} label={tab.label} onClose={handleClose}>
-      {content}
+      {tab.quickLookSource ? (
+        <section
+          aria-label="External file preview"
+          data-testid="external-preview-frame"
+          className="h-full min-h-0"
+        >
+          {content}
+        </section>
+      ) : (
+        content
+      )}
       {tab.type !== 'primer' &&
       tab.viewState?.entityDetailsOpen &&
       tab.viewState.entityDetailsEntityId ? (

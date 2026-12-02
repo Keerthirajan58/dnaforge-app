@@ -49,7 +49,9 @@ import {
   useSequenceHasSangerTrace,
 } from '../tracks/SequenceTracksView';
 import { WebGLMap } from '@waypoint/plasmid-viewer';
+import { useSequenceDataLayers } from '../data-layers/useSequenceDataLayers';
 import { SharedSequenceReadViewer } from './SharedSequenceReadViewer';
+import { bindSangerReadViewProjection } from '../sanger-read-lifecycle-telemetry';
 import type { SharedAlignmentLane } from './shared-sequence-read-model';
 import type { SequenceComparisonInput } from './sequence-comparison-input';
 import type { WebGLMapHandle, BackboneSegment } from '@waypoint/plasmid-viewer';
@@ -89,7 +91,7 @@ import { useSequenceScrollNavigation } from './useSequenceScrollNavigation';
 import { useSequenceClipboardActions, type CopySelection } from './useSequenceClipboardActions';
 import { useTranslationDialogStore } from '../translation-dialog-store';
 import { useSequenceContextMenuState } from './useSequenceContextMenuState';
-import type { ActiveOverlaySnapshot } from '../../ai/public/selection-descriptor/active-overlays';
+import type { ActiveOverlaySnapshot } from '../../ai/selection-descriptor/active-overlays';
 import { useWorkspaceViewerAskAi } from './useWorkspaceViewerAskAi';
 import { useSequenceCutSitesView } from './useSequenceCutSitesView';
 import { useSequenceSelectionState } from './useSequenceSelectionState';
@@ -134,7 +136,7 @@ import { buildOrfDraft } from '../build-orf-draft';
 import { observeSequenceSearch } from '../sequence-search-telemetry';
 import { observeOrfDetection } from '../orf-detection-observation';
 import { ORFDetectionNotice } from './ORFDetectionNotice';
-import { useTabViewState } from '../../canvas/public/hooks/useTabViewState';
+import { useTabViewState } from '../../canvas/hooks/useTabViewState';
 import { useSequenceEditModeStore } from '../../../stores/sequence-edit-mode-store';
 import { useEmptySequenceEntryStore } from '../empty-sequence-entry-store';
 import { useWorkspaceViewerFindCommands } from './useWorkspaceViewerFindCommands';
@@ -215,6 +217,7 @@ interface WorkspaceViewerProps {
   editingPending?: boolean;
   savePending?: boolean;
   sequence: AnnotatedSequence;
+  dataLayerSourceSequence?: AnnotatedSequence;
   plasmid: ParsedPlasmid;
   circular: boolean;
   initialEditMode?: boolean;
@@ -378,6 +381,7 @@ function WorkspaceViewerInternal({
   editingPending = false,
   savePending = false,
   sequence: sourceSequence,
+  dataLayerSourceSequence,
   plasmid: sourcePlasmid,
   circular,
   initialEditMode = false,
@@ -1565,6 +1569,15 @@ function WorkspaceViewerInternal({
     hideMinimap
   );
   const mapCameraZoomVisible = actualWebGLMapVisible;
+  const genomicMarkup = useSequenceDataLayers({
+    documentId: entityId,
+    sequence: sourceSequence,
+    dataLayerSourceSequence,
+    selection: seqView.dataLayerSelection,
+    onSelectionChange: (selection) => patchSeqView({ dataLayerSelection: selection }),
+    signalsSupported: !sharedReadViewerActive && !isSequenceViewTransformed && !mapTopologyCircular,
+    enabled: surface === 'sequence' && !sharedReadViewerActive,
+  });
   const annotationCatalog = useSequenceMapAnnotationCatalog({
     entityId: tabStateKey,
     document: sourceSequence,
@@ -1573,7 +1586,13 @@ function WorkspaceViewerInternal({
     rendererReadyEpoch: webglRendererReadyEpoch,
     mapCircular: mapTopologyCircular,
     layout: seqView.annotationCatalogLayout,
+    supplementalTracks: genomicMarkup.tracks,
   });
+  const mapTracksOwnerId =
+    annotationCatalog?.ownerTabId ??
+    (genomicMarkup.trackControls.rows.length > 0 || genomicMarkup.trackControls.errors.length > 0
+      ? genomicMarkup.ownerTabId
+      : undefined);
 
   useEffect(() => {
     const previousShape = previousEffectiveMapShapeRef.current;
@@ -1818,6 +1837,7 @@ function WorkspaceViewerInternal({
         : { ...sequence, annotations: annotationsWithPreview as Annotation[] },
     [sequence, annotationsWithPreview]
   );
+  bindSangerReadViewProjection(sourceSequence, sequenceWithExtensionPreview);
   useEffect(() => {
     const store = crossSurfaceStores.cdsExtensionHoverStore;
     const drain = () => {
@@ -2867,10 +2887,11 @@ function WorkspaceViewerInternal({
                 onGeometryHeightChange={handleMinimapGeometryHeightChange}
                 onMapZoomChange={handleMapZoomChange}
                 mapControls={
-                  annotationCatalog ? (
+                  mapTracksOwnerId ? (
                     <SequenceAnnotationTracksControl
-                      ownerTabId={annotationCatalog.ownerTabId}
+                      ownerTabId={mapTracksOwnerId}
                       mapCircular={mapTopologyCircular}
+                      dataLayers={genomicMarkup.trackControls}
                     />
                   ) : undefined
                 }
@@ -2885,6 +2906,8 @@ function WorkspaceViewerInternal({
                 webglMap={
                   <WebGLMap
                     changedAnnotationNames={changedAnnotationNames}
+                    annotationColorsByIdentity={genomicMarkup.annotationColorsByIdentity}
+                    missingAnnotationColor={genomicMarkup.missingColor}
                     ref={setMinimapHandle}
                     plasmid={webglPlasmid}
                     width={minimapWidth}

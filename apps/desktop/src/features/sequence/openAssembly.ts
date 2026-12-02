@@ -2,9 +2,9 @@ import {
   referenceViewCompatibility,
   reconcileReferenceAnnotationTracks,
 } from './reference-view-compatibility';
-import { useCanvasStore } from '../canvas/public/store';
-import { presentDocument } from '../canvas/public/present-document';
-import type { OpenStrategy } from '../canvas/public/document-presentation';
+import { useCanvasStore } from '../canvas/store';
+import { presentDocument } from '../canvas/present-document';
+import type { OpenStrategy } from '../canvas/document-presentation';
 import { platform } from '../../platform';
 import {
   type ReferenceAssemblyEntry,
@@ -52,6 +52,9 @@ export interface OpenAssemblyOptions {
 }
 
 export interface OpenAssemblyViewRestore {
+  readonly sequenceDataLayers?: IndexedGenomeTabState['sequenceDataLayers'];
+  readonly contactProjection?: IndexedGenomeTabState['contactProjection'];
+  readonly comparisonProjection?: IndexedGenomeTabState['comparisonProjection'];
   readonly bamTracks?: IndexedGenomeTabState['bamTracks'];
   readonly signalReadPileupViews?: IndexedGenomeTabState['signalReadPileupViews'];
   readonly variantSource?: IndexedGenomeTabState['variantSource'];
@@ -222,6 +225,9 @@ function buildOpenAssemblyIndexedGenomeFields(args: {
     ...(args.restoreView
       ? {
           scope: { ...args.restoreView.scope },
+          sequenceDataLayers: args.restoreView.sequenceDataLayers,
+          contactProjection: args.restoreView.contactProjection,
+          comparisonProjection: args.restoreView.comparisonProjection,
           dataTracks: args.restoreView.dataTracks.map((track) => ({ ...track })),
           bamTracks: args.restoreView.bamTracks?.map((track) => ({ ...track })) ?? [],
           signalReadPileupViews:
@@ -391,16 +397,13 @@ function mountOpenAssemblyTab(args: {
   for (const [panelId, panel] of Object.entries(useCanvasStore.getState().panels)) {
     const currentTab = panel.tabs.find((candidate) => candidate.id === tabId);
     if (currentTab) {
-      useCanvasStore.getState().updateTab(panelId, tabId, {
-        ...(args.options.intoTabId
-          ? {
-              entityId: assemblyEntityId,
-              label: args.options.viewEntity?.name ?? args.entryName,
-              sequenceDocument: { kind: 'indexed-sequence' as const, documentId: assemblyEntityId },
-            }
-          : {}),
+      const annotationPolicy =
+        args.options.refreshExistingTabOnly && !args.options.restoreView
+          ? (currentTab.initialAnnotationMapperPolicy ?? args.initialAnnotationMapperPolicy)
+          : args.initialAnnotationMapperPolicy;
+      const updates: import('../canvas/types').TabUpdates = {
         loadStatus: 'indexed-pending',
-        initialAnnotationMapperPolicy: { ...args.initialAnnotationMapperPolicy },
+        initialAnnotationMapperPolicy: { ...annotationPolicy },
         indexedGenome: args.indexedGenome,
         ...(!args.options.viewEntity && !args.options.refreshExistingTabOnly
           ? { isDirty: true }
@@ -425,7 +428,21 @@ function mountOpenAssemblyTab(args: {
               },
             }
           : {}),
-      });
+      };
+      const canvas = useCanvasStore.getState();
+      if (args.options.intoTabId) {
+        canvas.retargetTab(
+          panelId,
+          tabId,
+          {
+            type: 'sequence',
+            sequenceDocument: { kind: 'indexed-sequence', documentId: assemblyEntityId },
+          },
+          { ...updates, label: args.options.viewEntity?.name ?? args.entryName }
+        );
+      } else {
+        canvas.updateTab(panelId, tabId, updates);
+      }
       break;
     }
   }

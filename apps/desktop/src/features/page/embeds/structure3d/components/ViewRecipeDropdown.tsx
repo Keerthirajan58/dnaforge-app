@@ -1,14 +1,18 @@
 'use client';
 
-import { memo, useState, useRef, useEffect, useCallback } from 'react';
+import { UI_FIELD_CLASS } from '../../../../../components/ui/styles';
+import { memo, useRef } from 'react';
+import { MenuRow, MenuTrigger, useMenu } from '@waypoint/ui-components';
 import { PortalMenu } from '@/components/PortalMenu';
 import { safeFocus } from '@/shared/utils/safeFocus';
 import type { ViewRecipe } from '../types';
+import type { ProteinExtensionView } from '../hooks/useProteinExtensionView';
 
 interface ViewRecipeDropdownProps {
   activeRecipeId: string | null;
   activeRecipeNameFallback?: string;
   recipes: ViewRecipe[];
+  extensions?: ProteinExtensionView;
   onSelectRecipe: (recipe: ViewRecipe) => void;
   layout: 'sidebar' | 'bar';
 }
@@ -17,34 +21,52 @@ export const ViewRecipeDropdown = memo(function ViewRecipeDropdown({
   activeRecipeId,
   activeRecipeNameFallback,
   recipes,
+  extensions,
   onSelectRecipe,
   layout,
 }: ViewRecipeDropdownProps) {
-  const [isOpen, setIsOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const close = useCallback(() => {
-    setIsOpen(false);
-    safeFocus(triggerRef.current, { preventScroll: true });
-  }, []);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const frame = requestAnimationFrame(() =>
+  const inputRef = useRef<HTMLInputElement>(null);
+  const activeId = extensions?.active ?? activeRecipeId;
+  const options = recipes.map(({ id, name }) => ({ id, textValue: name }));
+  if (extensions) {
+    if (!recipes.length) options.push({ id: 'native-scene', textValue: 'Scene' });
+    for (const { id, label } of extensions.installed) options.push({ id, textValue: label });
+  }
+  const removal = extensions?.installed.find(({ id }) => id === extensions.selectedId);
+  const actions = extensions
+    ? [
+        { id: 'install', textValue: 'Install protein extension…' },
+        ...(removal ? [{ id: 'uninstall', textValue: 'Uninstall ' + removal.label }] : []),
+      ]
+    : [];
+  const menu = useMenu({
+    items: [...options, ...actions],
+    selectedId: activeId,
+    onActivate: (id) => {
+      if (id === 'install') return inputRef.current?.click();
+      if (id === 'uninstall' && removal) {
+        void extensions?.uninstall(removal.id);
+        return;
+      }
+      const recipe = recipes.find((candidate) => candidate.id === id);
+      if (recipe) {
+        extensions?.select(null);
+        onSelectRecipe(recipe);
+      } else {
+        extensions?.select(id === 'native-scene' ? null : id);
+      }
+    },
+    onFocusItem: (id) =>
       safeFocus(
-        menuRef.current?.querySelector<HTMLElement>('[aria-checked="true"]') ??
-          menuRef.current?.querySelector<HTMLElement>('[role="menuitemradio"]')
-      )
-    );
-    return () => cancelAnimationFrame(frame);
-  }, [isOpen]);
-
-  const activeRecipeName = activeRecipeId
-    ? recipes.find((recipe) => recipe.id === activeRecipeId)?.name ||
-      activeRecipeNameFallback ||
-      'Custom'
-    : 'Custom';
-  const isCustom = !activeRecipeId;
+        menuRef.current?.querySelector<HTMLButtonElement>(`[data-menu-item-id="${CSS.escape(id)}"]`)
+      ),
+  });
+  const activeRecipeName =
+    options.find((option) => option.id === activeId)?.textValue ??
+    activeRecipeNameFallback ??
+    'Custom';
   const sidebar = layout === 'sidebar';
 
   return (
@@ -56,133 +78,92 @@ export const ViewRecipeDropdown = memo(function ViewRecipeDropdown({
       >
         {sidebar ? 'View' : 'View:'}
       </span>
-      <button
+      <MenuTrigger
         ref={triggerRef}
-        type="button"
+        density="compact"
         aria-label="Structure view"
         aria-haspopup="menu"
-        aria-expanded={isOpen}
-        disabled={recipes.length === 0}
-        onClick={() => setIsOpen((open) => !open)}
-        onKeyDown={(event) => {
-          if (event.key === 'ArrowDown') {
-            event.preventDefault();
-            setIsOpen(true);
-          } else if (event.key === 'Escape' && isOpen) {
-            event.preventDefault();
-            event.stopPropagation();
-            close();
-          }
-        }}
+        aria-expanded={menu.isOpen}
+        open={menu.isOpen}
+        disabled={!extensions && !recipes.length}
+        onClick={() => (menu.isOpen ? menu.close('trigger') : menu.openMenu(activeId))}
+        onKeyDown={menu.handleKeyDown}
         data-testid="structure-view-recipe-trigger"
-        className={`min-w-0 text-xs px-2 py-1 rounded-md border bg-bg text-fg text-left flex items-center justify-between gap-1.5 hover:border-fg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 ${
-          sidebar ? 'w-full' : ''
-        } ${isCustom ? 'border-warning/50 text-warning' : 'border-border'}`}
       >
-        <span className="truncate">{activeRecipeName}</span>
-        <svg
-          className={`w-3 h-3 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`}
-          viewBox="0 0 12 12"
-          fill="currentColor"
-        >
-          <path d="M6 8L2 4h8L6 8z" />
-        </svg>
-      </button>
+        <span className={activeId ? undefined : 'text-warning'}>{activeRecipeName}</span>
+      </MenuTrigger>
       <PortalMenu
-        open={isOpen}
+        density="compact"
+        selection
+        menu={menu}
+        open={menu.isOpen}
         anchorRef={triggerRef}
         surfaceRef={menuRef}
-        onRequestClose={close}
+        onRequestClose={menu.close}
         role="menu"
         aria-label="Structure view"
         data-testid="structure-view-recipe-menu"
         horizontalAlign="start"
         preferredSide={sidebar ? 'bottom' : 'top'}
-        className="min-w-[160px] py-1"
       >
-        <div
-          onKeyDown={(event) => {
-            const options = Array.from(
-              menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? []
-            );
-            const index = options.indexOf(document.activeElement as HTMLElement);
-            let next: number;
-            switch (event.key) {
-              case 'ArrowDown':
-                next = (index + 1) % options.length;
-                break;
-              case 'ArrowUp':
-                next = (index - 1 + options.length) % options.length;
-                break;
-              case 'Home':
-                next = 0;
-                break;
-              case 'End':
-                next = options.length - 1;
-                break;
-              case 'Escape':
-                event.preventDefault();
-                event.stopPropagation();
-                close();
-                return;
-              case 'Tab':
-                setIsOpen(false);
-                return;
-              default:
-                return;
-            }
-            event.preventDefault();
-            event.stopPropagation();
-            safeFocus(options[next]);
-          }}
-        >
-          {recipes.map((recipe) => (
-            <RecipeOption
-              key={recipe.id}
-              recipe={recipe}
-              isActive={recipe.id === activeRecipeId}
-              onClick={() => {
-                onSelectRecipe(recipe);
-                close();
-              }}
-            />
-          ))}
-        </div>
+        {options.map((recipe) => (
+          <MenuRow
+            key={recipe.id}
+            role="menuitemradio"
+            aria-checked={recipe.id === activeId}
+            selected={recipe.id === activeId}
+            active={menu.activeId === recipe.id}
+            tabIndex={menu.activeId === recipe.id ? 0 : -1}
+            data-menu-item-id={recipe.id}
+            data-testid={`structure-view-recipe-option-${recipe.id}`}
+            onPointerMove={() => menu.point(recipe.id)}
+            onClick={() => menu.activate(recipe.id)}
+          >
+            {recipe.textValue}
+          </MenuRow>
+        ))}
+        {actions.map((action) => (
+          <MenuRow
+            key={action.id}
+            role="menuitem"
+            active={menu.activeId === action.id}
+            tabIndex={menu.activeId === action.id ? 0 : -1}
+            data-menu-item-id={action.id}
+            onPointerMove={() => menu.point(action.id)}
+            onClick={() => menu.activate(action.id)}
+          >
+            {action.textValue}
+          </MenuRow>
+        ))}
       </PortalMenu>
+      {extensions && (
+        <>
+          <input
+            type="file"
+            className={UI_FIELD_CLASS}
+            hidden
+            ref={inputRef}
+            accept=".json"
+            aria-label="Install protein extension"
+            data-testid="install-protein-extension-file"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = '';
+              if (file) void extensions.install(file);
+            }}
+          />
+          {extensions.pending && (
+            <span role="status" className="text-xs text-fg-muted">
+              Applying extension…
+            </span>
+          )}
+          {extensions.error && (
+            <span role="alert" className="text-xs text-warning">
+              {extensions.error}
+            </span>
+          )}
+        </>
+      )}
     </div>
   );
 });
-
-function RecipeOption({
-  recipe,
-  isActive,
-  onClick,
-}: {
-  recipe: ViewRecipe;
-  isActive: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="menuitemradio"
-      aria-checked={isActive}
-      onClick={onClick}
-      data-testid={`structure-view-recipe-option-${recipe.id}`}
-      className={`w-full px-2 py-1 text-xs text-left flex items-center gap-1.5 focus-visible:outline-none focus-visible:bg-bg-muted focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent ${
-        isActive ? 'bg-accent/10 text-accent' : 'text-fg hover:bg-bg-muted'
-      }`}
-    >
-      {isActive && <CheckIcon />}
-      <span className={isActive ? '' : 'pl-4'}>{recipe.name}</span>
-    </button>
-  );
-}
-
-function CheckIcon() {
-  return (
-    <svg className="w-3 h-3 shrink-0" viewBox="0 0 12 12" fill="none" stroke="currentColor">
-      <path d="M2 6l2.5 2.5L10 3" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}

@@ -1,12 +1,12 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { useCanvasStore } from '../../canvas/public/store';
+import { useCanvasStore } from '../../canvas/store';
 const { activeHost } = vi.hoisted(() => ({ activeHost: vi.fn() }));
 import {
   isRegisteredStructureAgentVisible,
   type RegisteredStructureVisibilityCandidate,
 } from './visibility';
 
-vi.mock('../../page/public/embeds/structure3d/molstar/cache', () => ({
+vi.mock('../../page/embeds/structure3d/molstar/cache', () => ({
   hasActiveMolstarViewerHost: activeHost,
 }));
 const candidate = (id: string): RegisteredStructureVisibilityCandidate => ({
@@ -96,4 +96,32 @@ it('keeps a separately opened saved view visible even when its old inspection no
     },
   });
   expect(isRegisteredStructureAgentVisible(candidate('retained'))).toBe(true);
+});
+it('shows a retained protein of the inspection while it renders in the background', () => {
+  const canvas = useCanvasStore.getState();
+  const [tab] = canvas.panels.main.tabs;
+  useCanvasStore.setState({
+    panels: {
+      main: {
+        ...canvas.panels.main,
+        tabs: [
+          {
+            ...tab,
+            structureInspection: {
+              ...tab.structureInspection!,
+              retainedProteinViews: {
+                'other-protein-key': {
+                  candidateId: 'saved:other',
+                  request: { entityId: 'dna', translation: 'MKV' },
+                  viewSettings: { candidateId: 'saved:other', structureViewId: 'other-protein' },
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+  expect(isRegisteredStructureAgentVisible(candidate('other-protein'))).toBe(true);
+  expect(isRegisteredStructureAgentVisible(candidate('retained'))).toBe(false);
 });

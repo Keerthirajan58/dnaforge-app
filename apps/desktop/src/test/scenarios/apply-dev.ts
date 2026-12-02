@@ -38,7 +38,7 @@ import type { QuickLookPackageReceipt } from '../../shared/file-association-ipc'
 import { DEFAULT_INDEXED_ANNOTATION_MAPPER_POLICY } from '../../shared/indexed-genome';
 import { isDesktopRuntime } from '../../utils/environment';
 import { createRuntimeProfile, type RuntimeProfile } from '../../shared/runtime-profile';
-import type { LimsImportPlan } from '../../shared/lims';
+import type { LimsImportPlan } from '@waypoint/scientific-artifacts/shared/lims';
 import type { DrawerType } from '../../features/sequence/hooks/useDrawerState';
 import {
   clearRequestedSequenceDrawer,
@@ -190,6 +190,7 @@ async function openPresetReferenceAssemblyIfAny(
 ): Promise<{ panelId: string; tabId: string } | null> {
   const strategies = [
     preset.referenceAssemblyId,
+    preset.referenceSourcePath,
     preset.indexedReference,
     preset.hostedReferenceCatalogId,
   ].filter((value) => value != null);
@@ -200,6 +201,38 @@ async function openPresetReferenceAssemblyIfAny(
     throw new Error(`Dev preset ${preset.id} declares a hosted mode without a hosted reference.`);
   }
   if (strategies.length === 0) return null;
+
+  if (preset.referenceSourcePath) {
+    const [{ platform }, { openAssembly }] = await Promise.all([
+      import('../../platform'),
+      import('../../features/sequence/openAssembly'),
+    ]);
+    const projectRoot = await platform().path.projectRoot();
+    if (!projectRoot) throw new Error('Reference examples require a development checkout.');
+    const result = await platform().referenceAssets.importLocal({
+      operationId: crypto.randomUUID(),
+      themeMode: 'light',
+      sourcePath: `${projectRoot}/${preset.referenceSourcePath}`,
+    });
+    if (result.status !== 'ready') throw new Error('Example reference import did not complete.');
+    const deadline = Date.now() + 120000;
+    while (true) {
+      const status = await platform().referenceAssets.getLocalPreparationStatus({
+        assemblyId: result.entry.id,
+      });
+      if (status?.status === 'ready') break;
+      if (status?.status === 'failed') throw new Error(status.label);
+      if (Date.now() > deadline) throw new Error('Example reference preparation is still running.');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    const entry = (await platform().referenceAssets.listLocal()).find(
+      (e) => e.id === result.entry.id
+    );
+    if (!entry) throw new Error('The prepared example reference is unavailable.');
+    const tabId = await openAssembly(entry, { annotationThemeMode: 'light' });
+    if (!tabId) throw new Error('The example reference could not open.');
+    return findOpenTab(tabId);
+  }
 
   const active = activeIndexedAssembly();
 
@@ -487,6 +520,60 @@ async function applyResolvedDevScenarioPreset(
     if (openReferenceAfterScenario) {
       openedReference = await openPresetReferenceAssemblyIfAny(preset);
     }
+    if (preset.nativeContactProjection) {
+      if (!openedReference) throw new Error('The contact example requires its indexed reference.');
+      const [{ platform }, { NATIVE_CONTACT_FIXTURE }, { materializeNativeProjectionSource }] =
+        await Promise.all([
+          import('../../platform'),
+          import('./native-contact-fixture'),
+          import('./native-projection-source-fixture'),
+        ]);
+      const materialized = await materializeNativeProjectionSource({
+        projectName: 'Chromosome contacts',
+        relativePath: NATIVE_CONTACT_FIXTURE.path,
+        sha256: NATIVE_CONTACT_FIXTURE.sha256,
+      });
+      const source = { ...NATIVE_CONTACT_FIXTURE, path: materialized.path };
+      const loaded = await platform().contactSources.read({
+        project: materialized.project,
+        source,
+      });
+      const panel = useCanvasStore.getState().panels[openedReference.panelId];
+      const current = panel?.tabs.find((tab) => tab.id === openedReference.tabId);
+      if (!current?.indexedGenome)
+        throw new Error('The contact reference was closed before attachment.');
+      useCanvasStore.getState().updateTab(openedReference.panelId, openedReference.tabId, {
+        label: loaded.label,
+        indexedGenome: {
+          ...current.indexedGenome,
+          contactProjection: {
+            kind: 'contact-matrix',
+            project: materialized.project,
+            source,
+          },
+        },
+      });
+    }
+    if (preset.nativeComparisonProjection) {
+      if (!openedReference)
+        throw new Error('The comparison example requires its indexed reference.');
+      const { applyNativeComparisonProjection } = await import('./native-comparison-view');
+      await applyNativeComparisonProjection(openedReference.tabId);
+    }
+    if (preset.nativeExpressionTracks) {
+      if (!openedReference)
+        throw new Error('The expression example requires its indexed reference.');
+      const { applyNativeExpressionTracks } = await import('./native-expression-tracks');
+      await applyNativeExpressionTracks(openedReference.tabId);
+    }
+    if (preset.nativeOrdinaryExpression) {
+      const { applyNativeOrdinaryExpression } = await import('./native-ordinary-expression');
+      await applyNativeOrdinaryExpression();
+    }
+    if (preset.nativeDataLayerExample) {
+      const { applyNativeDataLayerExample } = await import('./native-data-layer-examples');
+      await applyNativeDataLayerExample(preset.nativeDataLayerExample, openedReference?.tabId);
+    }
     await applyPresetUcscCatalogTracksIfAny(preset);
     const composedTabId = await applyPresetTrackViewCompositionIfAny(preset);
     if (
@@ -503,6 +590,7 @@ async function applyResolvedDevScenarioPreset(
         await applyStreamedInlineReferenceText(scenario);
       }
     }
+    await preset.afterApply?.();
     activeDevScenarioPresetId = preset.id;
     if (!preset.noAutoReplay) {
       recordLastAppliedDevScenarioPreset(preset.id);
@@ -604,7 +692,7 @@ async function applyPresetTrackViewCompositionIfAny(
   if (preset.trackViewLocalSources) {
     const [{ platform }, { admitIndexedBigWigRequest }] = await Promise.all([
       import('../../platform'),
-      import('../../features/sequence/public/indexed-track-admission'),
+      import('../../features/sequence/indexed-track-admission'),
     ]);
     const projectRoot = await platform().path.projectRoot();
     if (!projectRoot) {
@@ -752,35 +840,41 @@ async function persistComposedTrackViewAsSaved(
     document,
     expectedRevision: existing?.revision ?? null,
   });
-  useCanvasStore.getState().updateTab(found.panelId, tabId, {
-    entityId: saved.document.id,
-    label: saved.document.name,
-    sequenceDocument: { kind: 'indexed-sequence', documentId: saved.document.id },
-    trackView: saved,
-    isDirty: false,
-    initialAnnotationMapperPolicy: { ...saved.document.annotation.policy },
-    indexedGenome: {
-      ...indexedGenome,
-      scope: { ...saved.document.scope },
-      dataTracks: saved.document.dataTracks.map((track) => ({ ...track })),
-      bamTracks: saved.document.bamTracks.map((track) => ({ ...track })),
-      variantSource: saved.document.variantSource,
+  useCanvasStore.getState().retargetTab(
+    found.panelId,
+    tabId,
+    {
+      type: 'sequence',
+      sequenceDocument: { kind: 'indexed-sequence', documentId: saved.document.id },
     },
-    viewState: {
-      ...found.tab.viewState,
-      indexedViewport: { ...saved.document.viewport },
-      indexedViewportCommand: null,
-      indexedGenomeViewRestoreCommand: {
-        id: crypto.randomUUID(),
-        viewport: { kind: 'assembly-range', ...saved.document.viewport },
-        annotationPolicy: { ...saved.document.annotation.policy },
-        orderedAnnotationTrackIds: [...saved.document.annotation.orderedTrackIds],
-        visibleAnnotationTrackIds: Object.entries(saved.document.annotation.visibilityByTrackId)
-          .filter(([, visible]) => visible)
-          .map(([trackId]) => trackId),
+    {
+      label: saved.document.name,
+      trackView: saved,
+      isDirty: false,
+      initialAnnotationMapperPolicy: { ...saved.document.annotation.policy },
+      indexedGenome: {
+        ...indexedGenome,
+        scope: { ...saved.document.scope },
+        dataTracks: saved.document.dataTracks.map((track) => ({ ...track })),
+        bamTracks: saved.document.bamTracks.map((track) => ({ ...track })),
+        variantSource: saved.document.variantSource,
       },
-    },
-  });
+      viewState: {
+        ...found.tab.viewState,
+        indexedViewport: { ...saved.document.viewport },
+        indexedViewportCommand: null,
+        indexedGenomeViewRestoreCommand: {
+          id: crypto.randomUUID(),
+          viewport: { kind: 'assembly-range', ...saved.document.viewport },
+          annotationPolicy: { ...saved.document.annotation.policy },
+          orderedAnnotationTrackIds: [...saved.document.annotation.orderedTrackIds],
+          visibleAnnotationTrackIds: Object.entries(saved.document.annotation.visibilityByTrackId)
+            .filter(([, visible]) => visible)
+            .map(([trackId]) => trackId),
+        },
+      },
+    }
+  );
 }
 
 function assemblyGlobalViewport(
@@ -1331,7 +1425,7 @@ async function registerScenarioSequenceSources(scenario: AppScenario): Promise<v
   if (!scenario.sequenceSources) return;
 
   const [{ bindCatalogEntityToFile, registerCatalogEntity }, { findContainingPathBoundary }] =
-    await Promise.all([import('../../db/workspace-catalog'), import('../../shared/path-boundary')]);
+    await Promise.all([import('../../db/workspace-catalog'), import('@waypoint/scientific-artifacts/shared/path-boundary')]);
 
   for (const [documentId, source] of Object.entries(scenario.sequenceSources)) {
     if (source.sequenceDocument?.kind === 'managed-sequence') continue;

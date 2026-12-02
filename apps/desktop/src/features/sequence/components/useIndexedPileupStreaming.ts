@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 
 import type { CoverageSignal, PileupRecord, PileupTrackData } from '@waypoint/genome-data';
 import {
@@ -27,7 +27,7 @@ import {
   type IndexedFirstInteractionReadinessSignal,
 } from './indexed-first-interaction-readiness';
 import { alignedReadSourceGenerationKey } from '../../../shared/aligned-read-source-generation';
-import type { PileupSource } from '../pileup-source';
+import { alignmentRequestPath, type PileupSource } from '../pileup-source';
 
 type PileupRange = { start: number; end: number };
 
@@ -145,17 +145,27 @@ type TileEnginePublishedFeedWindow = Window & {
   __tileEnginePublishedFeedSnapshot?: (trackId: string) => TileEnginePublishedFeedReceipt | null;
 };
 
+type TileDriverRetirementReason =
+  | 'sidecar-changed'
+  | 'source-generation-conflict'
+  | 'source-identity-changed'
+  | 'view-inactive'
+  | 'track-not-streaming'
+  | 'track-admission-blocked'
+  | 'assembly-unavailable'
+  | 'viewer-unmounted';
+
 type AlignedReadLifecycleDebugEvent = {
   readonly trackId: string;
   readonly reason: string;
-  readonly classification: ReturnType<typeof classifyAlignedReadTileFailure>;
+  readonly classification: ReturnType<typeof classifyAlignedReadTileFailure> | 'retired';
   readonly sourceKey: string;
   readonly generation: number;
   readonly planKey: string;
 };
 
 type AlignedReadLifecycleDebugWindow = Window & {
-  __alignedReadLifecycleDebugEvents?: AlignedReadLifecycleDebugEvent[];
+  __alignedReadLifecycleDebugEvents?: Array<AlignedReadLifecycleDebugEvent & { atEpochMs: number }>;
   __webglDiagnosticsEnabled?: boolean;
   __webglExposeForTests?: boolean;
 };
@@ -180,7 +190,7 @@ function recordAlignedReadLifecycleDebugEvent(event: AlignedReadLifecycleDebugEv
   }
   target.__alignedReadLifecycleDebugEvents = [
     ...(target.__alignedReadLifecycleDebugEvents ?? []),
-    event,
+    { ...event, atEpochMs: Date.now() },
   ].slice(-32);
 }
 
@@ -196,6 +206,22 @@ type TileEngineDriverEntry = {
   publishedRenderer: object | null;
   pendingPresentation: PendingAlignedReadPresentation | null;
 };
+
+function retireTileDriver(
+  trackId: string,
+  entry: TileEngineDriverEntry,
+  reason: TileDriverRetirementReason
+): void {
+  recordAlignedReadLifecycleDebugEvent({
+    trackId,
+    classification: 'retired',
+    reason,
+    sourceKey: entry.sourceKey,
+    generation: entry.generation,
+    planKey: entry.planKey,
+  });
+  entry.driver.dispose();
+}
 
 type PendingAlignedReadPresentation = {
   sourceKey: string;
@@ -381,6 +407,7 @@ export function useIndexedPileupStreaming({
   const tileEngineLastRangeRef = useRef<PendingTileEngineReplay | null>(null);
   const tileEnginePendingCommitRef = useRef<PendingTileEngineReplay | null>(null);
   const tileEngineCommitTimerRef = useRef<number | null>(null);
+  const flushPendingTileEngineCommitRef = useRef<() => void>(() => undefined);
   const tileEngineLastCommitMsRef = useRef<number | null>(null);
   const tileEngineLastCommitPlanKeyRef = useRef<string | null>(null);
   const streamPileupViaTileEngineRef = useRef<
@@ -395,6 +422,7 @@ export function useIndexedPileupStreaming({
   );
   const tileEngineReplayContextKeyRef = useRef<string | null>(null);
   tileEngineReplayContextKeyRef.current = tileEngineReplayContextKey;
+  const tileEngineDebugFnRef = useRef<(() => unknown) | null>(null);
   const tileEngineOwnedTrackIds = useMemo(
     () =>
       activeStressDatasets
@@ -598,6 +626,38 @@ export function useIndexedPileupStreaming({
       ) {
         continue;
       }
+      if (pending.kind === 'reads' || pending.kind === 'empty') {
+        const presentation = currentRenderer?.getReadPresentationSnapshot?.(trackId);
+        const payload = tileEnginePublishedPayloadsRef.current.get(trackId);
+        const sourceGenerationKey = payload?.readSource?.sourceGenerationKey ?? '';
+        const presentationOwnerKey =
+          payload?.readSource?.presentationOwnerKey ?? sourceGenerationKey;
+        if (
+          !presentation ||
+          !payload ||
+          presentation.kind !== pending.kind ||
+          presentation.sourceGenerationKey !== sourceGenerationKey ||
+          presentation.presentationOwnerKey !== presentationOwnerKey ||
+          !pileupRangesEqual(
+            { start: presentation.viewStartBp, end: presentation.viewEndBp },
+            currentRange
+          ) ||
+          presentation.sourceCoversViewport !== true ||
+          presentation.truncated !== false ||
+          (pending.kind === 'reads' &&
+            (!Number.isFinite(presentation.meshCoverageFraction) ||
+              presentation.meshCoverageFraction < 0.999 ||
+              presentation.visible !== true ||
+              !Number.isSafeInteger(presentation.recordCount) ||
+              presentation.recordCount <= 0)) ||
+          (pending.kind === 'empty' &&
+            (presentation.visible !== false || presentation.recordCount !== 0))
+        ) {
+          if (trackLifecycle.getSnapshot()[trackId]?.phase === 'ready')
+            beginTrackStreaming(trackId, entry);
+          continue;
+        }
+      }
       entry.pendingPresentation = null;
       entry.lastPresentedRange = pending.range;
       const recovery = tileEngineRecoveryRef.current.get(trackId);
@@ -617,6 +677,7 @@ export function useIndexedPileupStreaming({
     }
     detachPresentedFrameSubscriptionIfIdle();
   }, [
+    beginTrackStreaming,
     clearTrackRecovery,
     clearTrackStallWatch,
     containerWidth,
@@ -738,7 +799,7 @@ export function useIndexedPileupStreaming({
       tileEngineBaseUrlRef.current = refreshedBaseUrl;
       clearAllTrackStallWatches();
       for (const [activeTrackId, activeEntry] of tileEngineDriversRef.current.entries()) {
-        activeEntry.driver.dispose();
+        retireTileDriver(activeTrackId, activeEntry, 'sidecar-changed');
         clearTileEnginePublishedFeedReceipt(activeTrackId, tileEnginePublisherEpoch);
         trackLifecycle.set(activeTrackId, { phase: 'loading' });
       }
@@ -783,7 +844,7 @@ export function useIndexedPileupStreaming({
         entry.pendingPresentation = null;
         detachPresentedFrameSubscriptionIfIdle();
         if (reason === 'http-409') {
-          entry.driver.dispose();
+          retireTileDriver(trackId, entry, 'source-generation-conflict');
           tileEngineDriversRef.current.delete(trackId);
           tileEnginePublishedPayloadsRef.current.delete(trackId);
           clearTileEnginePublishedFeedReceipt(trackId, tileEnginePublisherEpoch);
@@ -1110,7 +1171,7 @@ export function useIndexedPileupStreaming({
         if (entry && entry.sourceKey !== sourceKey) {
           clearTrackRecovery(trackId);
           clearTrackStallWatch(trackId);
-          entry.driver.dispose();
+          retireTileDriver(trackId, entry, 'source-identity-changed');
           tileEngineDriversRef.current.delete(trackId);
           tileEnginePublishedPayloadsRef.current.delete(trackId);
           clearTileEnginePublishedFeedReceipt(trackId, tileEnginePublisherEpoch);
@@ -1126,7 +1187,7 @@ export function useIndexedPileupStreaming({
           const driver = new TileEngineDriver({
             assembly: asm,
             source: {
-              bamPath: ds.source.bamPath,
+              bamPath: alignmentRequestPath(ds.source),
               indexPath: ds.source.indexPath,
               referencePath: ds.source.referencePath,
               generation: ds.source.generation,
@@ -1144,6 +1205,92 @@ export function useIndexedPileupStreaming({
               scheduleTrackRecovery(trackId, driver, reason, {
                 requiredReadBand: key.sourceId.startsWith('aln:'),
               }),
+            onReadPresentationReuse: (presentation) => {
+              if (!enabledRef.current) return;
+              const currentAssembly = rendererAssemblyRef.current;
+              const currentDataset = activeStressDatasetsRef.current.find(
+                (dataset) => dataset.trackId === trackId && isTileEngineOwnedPileupDataset(dataset)
+              );
+              const currentMap = webglRef.current;
+              const renderer = currentMap?.getLinearRenderer?.();
+              const currentEntry = tileEngineDriversRef.current.get(trackId);
+              const payload = tileEnginePublishedPayloadsRef.current.get(trackId);
+              const currentRange = currentAssembly
+                ? normalizeTileEngineDataRange(
+                    currentMap?.getViewportRange?.(),
+                    currentAssembly.totalLengthBp
+                  )
+                : null;
+              const reusedRange = currentAssembly
+                ? normalizeTileEngineDataRange(
+                    presentation.viewRange,
+                    currentAssembly.totalLengthBp
+                  )
+                : null;
+              const currentPlanKey =
+                currentRange && currentAssembly
+                  ? tileEngineCommitPlanKey(
+                      currentRange,
+                      currentAssembly,
+                      containerWidthRef.current
+                    )
+                  : null;
+              const kind = alignedReadReadyKindForFeed(presentation.feed);
+              if (
+                !isCurrentTileEngineFeedSource({
+                  currentAssembly,
+                  currentBaseUrl: tileEngineBaseUrlRef.current,
+                  currentDataset,
+                  sourceKey,
+                  referencePathsKey: referencePathsKeyRef.current,
+                }) ||
+                currentEntry?.driver !== driver ||
+                currentEntry.sourceKey !== sourceKey ||
+                !currentMap ||
+                !renderer ||
+                currentEntry.publishedRenderer !== renderer ||
+                renderer !== presentationRendererRef.current ||
+                payload?.records !== presentation.feed.records ||
+                !currentRange ||
+                !pileupRangesEqual(currentRange, reusedRange) ||
+                !pileupRangesEqual(currentEntry.currentRange, currentRange) ||
+                currentEntry.planKey !== currentPlanKey ||
+                (kind !== 'reads' && kind !== 'empty')
+              )
+                return;
+              firstInteractionReadinessRef.current.noteCoverageFeed(
+                renderer,
+                trackId,
+                currentRange,
+                { ...presentation.feed, viewRange: currentRange }
+              );
+              const status = trackLifecycle.getSnapshot()[trackId];
+              if (
+                (pileupRangesEqual(currentEntry.pendingPresentation?.range ?? null, currentRange) &&
+                  currentEntry.pendingPresentation?.kind === kind &&
+                  currentEntry.pendingPresentation.requiredReadBandReady ===
+                    presentation.requiredReadBandReady) ||
+                (pileupRangesEqual(currentEntry.lastPresentedRange, currentRange) &&
+                  status?.phase === 'ready' &&
+                  status.kind === kind)
+              )
+                return;
+              if (status?.phase === 'ready') beginTrackStreaming(trackId, currentEntry);
+              tileEnginePublicationSequenceRef.current += 1;
+              currentEntry.pendingPresentation = {
+                sourceKey: currentEntry.sourceKey,
+                generation: currentEntry.generation,
+                rendererGeneration: presentationRendererGenerationRef.current,
+                requestSequence: currentEntry.requestSequence,
+                publicationSequence: tileEnginePublicationSequenceRef.current,
+                planKey: currentEntry.planKey,
+                range: currentRange,
+                kind,
+                requiredReadBandReady: presentation.requiredReadBandReady,
+              };
+              ensurePresentedFrameSubscription(currentMap);
+              currentMap.requestRender?.();
+            },
             onCoverageAtlasReuse: (presentation) => {
               if (!enabledRef.current) return;
               const currentAssembly = rendererAssemblyRef.current;
@@ -1262,12 +1409,12 @@ export function useIndexedPileupStreaming({
                       containerWidthRef.current
                     )
                   : null;
-              if (
+              const feedMatchesCurrentPlan =
                 progressEntry?.driver === driver &&
-                currentDataRange &&
+                currentDataRange !== null &&
                 pileupRangesEqual(currentDataRange, feedViewRange) &&
-                progressEntry.planKey === progressPlanKey
-              ) {
+                progressEntry.planKey === progressPlanKey;
+              if (feedMatchesCurrentPlan) {
                 const currentStatus = trackLifecycle.getSnapshot()[trackId];
                 const progressSignature = alignedReadFeedProgressSignature(feed);
                 if (
@@ -1353,9 +1500,11 @@ export function useIndexedPileupStreaming({
                 !terminalCoverageError &&
                 presentationKind !== 'reads' &&
                 presentationKind !== 'empty';
+              const presentsEmptyViewport = feedMatchesCurrentPlan && presentationKind === 'empty';
+              const feedRecords = presentsEmptyViewport ? [] : feed.records;
               const publishedRecords = retainsCommittedExactOwner
                 ? (previousPayload?.records ?? [])
-                : feed.records;
+                : feedRecords;
               const publishedReadSource = retainsCommittedExactOwner
                 ? previousPayload?.readSource
                 : feed.readSource
@@ -1364,6 +1513,7 @@ export function useIndexedPileupStreaming({
                       sourceGenerationKey: alignedReadSourceGenerationKey(
                         currentDataset?.source?.generation
                       ),
+                      presentationOwnerKey: sourceKey,
                     }
                   : undefined;
               const publishedPayload: PileupTrackData = {
@@ -1389,7 +1539,7 @@ export function useIndexedPileupStreaming({
                     }
                   : {}),
                 records: publishedRecords,
-                alternateColumns: feed.alternateColumns ?? [],
+                alternateColumns: presentsEmptyViewport ? [] : (feed.alternateColumns ?? []),
                 referenceIntervals: feed.referenceIntervals ?? [],
                 ...(publishedReadSource ? { readSource: publishedReadSource } : {}),
               };
@@ -1471,7 +1621,7 @@ export function useIndexedPileupStreaming({
           });
           if (typeof window !== 'undefined') {
             const w = tileEngineWindow();
-            w.__tileEngineDebug = () => {
+            const debugFn = () => {
               const out: Record<string, unknown> = {};
               const currentRange = webglRef.current?.getViewportRange?.() ?? null;
               const currentDataRange = normalizeTileEngineDataRange(
@@ -1492,6 +1642,18 @@ export function useIndexedPileupStreaming({
                       : undefined
                   ),
                   alignedReadLifecycle: {
+                    retirements: (
+                      window as AlignedReadLifecycleDebugWindow
+                    ).__alignedReadLifecycleDebugEvents
+                      ?.filter(
+                        (event) => event.trackId === tid && event.classification === 'retired'
+                      )
+                      .map((event) => ({
+                        reason: event.reason,
+                        generation: event.generation,
+                        atEpochMs: event.atEpochMs,
+                        sourceMatchesCurrent: event.sourceKey === activeEntry.sourceKey,
+                      })),
                     status: trackLifecycle.getSnapshot()[tid] ?? null,
                     sourceKey: activeEntry.sourceKey,
                     generation: activeEntry.generation,
@@ -1518,6 +1680,8 @@ export function useIndexedPileupStreaming({
               }
               return out;
             };
+            tileEngineDebugFnRef.current = debugFn;
+            w.__tileEngineDebug = debugFn;
             w.__tileEngineDriver = {
               built: (w.__tileEngineDriver?.built ?? 0) + 1,
               baseUrl,
@@ -1666,6 +1830,9 @@ export function useIndexedPileupStreaming({
     }
     commitTileEnginePending(pending);
   }, [commitTileEnginePending]);
+  useLayoutEffect(() => {
+    flushPendingTileEngineCommitRef.current = flushPendingTileEngineCommit;
+  }, [flushPendingTileEngineCommit]);
 
   const streamPileupViaTileEngine = useCallback(
     (range: PileupRange | null | undefined): boolean => {
@@ -1763,7 +1930,7 @@ export function useIndexedPileupStreaming({
 
         if (tileEngineCommitTimerRef.current == null) {
           tileEngineCommitTimerRef.current = window.setTimeout(
-            flushPendingTileEngineCommit,
+            () => flushPendingTileEngineCommitRef.current(),
             Math.max(0, TILE_ENGINE_CAMERA_COMMIT_MIN_MS - elapsed)
           );
         }
@@ -1914,7 +2081,9 @@ export function useIndexedPileupStreaming({
     clearAllTrackStallWatches();
     clearSidecarResolutionRecovery();
     tileEngineUrlResolvingRef.current = false;
-    for (const entry of tileEngineDriversRef.current.values()) entry.driver.dispose();
+    for (const [trackId, entry] of tileEngineDriversRef.current) {
+      retireTileDriver(trackId, entry, 'view-inactive');
+    }
     tileEngineDriversRef.current.clear();
     detachPresentedFrameSubscriptionIfIdle();
   }, [
@@ -1962,12 +2131,16 @@ export function useIndexedPileupStreaming({
       if (!live.has(trackId)) {
         clearTrackRecovery(trackId);
         clearTrackStallWatch(trackId);
-        entry.driver.dispose();
+        const admissionError = activeStressDatasets.find((dataset) => dataset.trackId === trackId)
+          ?.source?.admissionError;
+        retireTileDriver(
+          trackId,
+          entry,
+          admissionError ? 'track-admission-blocked' : 'track-not-streaming'
+        );
         tileEngineDriversRef.current.delete(trackId);
         tileEnginePublishedPayloadsRef.current.delete(trackId);
         clearTileEnginePublishedFeedReceipt(trackId, tileEnginePublisherEpoch);
-        const admissionError = activeStressDatasets.find((dataset) => dataset.trackId === trackId)
-          ?.source?.admissionError;
         if (admissionError) {
           trackLifecycle.set(trackId, {
             phase: 'blocked',
@@ -2007,7 +2180,7 @@ export function useIndexedPileupStreaming({
     for (const [trackId, entry] of tileEngineDriversRef.current.entries()) {
       clearTrackRecovery(trackId);
       clearTrackStallWatch(trackId);
-      entry.driver.dispose();
+      retireTileDriver(trackId, entry, 'assembly-unavailable');
       tileEnginePublishedPayloadsRef.current.delete(trackId);
       clearTileEnginePublishedFeedReceipt(trackId, tileEnginePublisherEpoch);
       trackLifecycle.remove(trackId);
@@ -2042,14 +2215,21 @@ export function useIndexedPileupStreaming({
       clearAllTrackStallWatches();
       clearSidecarResolutionRecovery();
       tileEnginePendingCommitRef.current = null;
-      for (const entry of drivers.values()) entry.driver.dispose();
-      for (const trackId of drivers.keys()) {
+      for (const [trackId, entry] of drivers) {
+        retireTileDriver(trackId, entry, 'viewer-unmounted');
         publishedPayloads.delete(trackId);
         clearTileEnginePublishedFeedReceipt(trackId, tileEnginePublisherEpoch);
       }
       drivers.clear();
       detachPresentedFrameSubscription();
       trackLifecycle.clear();
+      if (typeof window !== 'undefined' && tileEngineDebugFnRef.current) {
+        const w = tileEngineWindow();
+        if (w.__tileEngineDebug === tileEngineDebugFnRef.current) {
+          delete w.__tileEngineDebug;
+        }
+        tileEngineDebugFnRef.current = null;
+      }
     };
   }, [
     clearAllTrackRecovery,
@@ -2177,7 +2357,16 @@ function rendererCoverageOverlapsRange(
 }
 
 function pileupRangesEqual(a: PileupRange | null, b: PileupRange | null): boolean {
-  return Boolean(a && b && a.start === b.start && a.end === b.end);
+  if (!a || !b || ![a.start, a.end, b.start, b.end].every(Number.isFinite)) return false;
+  const equalCoordinate = (left: number, right: number): boolean => {
+    if (left === right) return true;
+    const magnitude = Math.max(Math.abs(left), Math.abs(right));
+    let exponent = Math.floor(Math.log2(magnitude));
+    if (2 ** exponent > magnitude) exponent -= 1;
+    const ulp = Math.max(Number.MIN_VALUE, 2 ** (exponent - 52));
+    return Math.abs(left - right) <= Math.min(1e-6, ulp * 4);
+  };
+  return equalCoordinate(a.start, b.start) && equalCoordinate(a.end, b.end);
 }
 
 function alignedReadFeedProgressSignature(feed: TileEngineFeed): string {

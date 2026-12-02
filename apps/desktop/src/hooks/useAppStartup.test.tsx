@@ -1,7 +1,12 @@
-import { StrictMode } from 'react';
+import { StrictMode, useEffect, useReducer } from 'react';
 import { renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useAppStartup } from './useAppStartup';
+import { resolveConsentPolicy } from '@waypoint/analytics-policy';
+import {
+  createInitialAppStartupState,
+  reduceAppStartupState,
+  useAppStartup,
+} from './useAppStartup';
 
 const mocks = vi.hoisted(() => ({
   hosted: true,
@@ -37,16 +42,10 @@ vi.mock('../features/design', () => ({ startMocloFactoryStageOutputSync: vi.fn()
 
 function startupOptions(): Parameters<typeof useAppStartup>[0] {
   return {
-    shellPrepared: true,
-    setShellPrepared: vi.fn(),
-    shellError: null,
-    setShellError: vi.fn(),
-    workspaceRestored: true,
-    setWorkspaceRestored: vi.fn(),
+    startupState: { phase: 'ready' },
+    dispatchStartup: vi.fn(),
     workspaceLoading: false,
     workspaceError: null,
-    libraryLoaded: true,
-    projectCollectionRestoredRef: { current: true },
     optionalSetupStarted: { current: false },
     getDevTestWindow: () => null,
     devScenarioRuntimeEnabled: false,
@@ -58,6 +57,8 @@ function startupOptions(): Parameters<typeof useAppStartup>[0] {
 describe('hosted versus desktop startup analytics', () => {
   afterEach(() => {
     mocks.hosted = true;
+    mocks.getSetting.mockReset().mockResolvedValue(null);
+    mocks.setSetting.mockReset().mockResolvedValue(undefined);
     localStorage.clear();
     vi.clearAllMocks();
   });
@@ -195,6 +196,103 @@ describe('hosted versus desktop startup analytics', () => {
     expect(mocks.optOutAnalytics).toHaveBeenCalledTimes(1);
   });
 
+  it('asks for explicit opt-in when an acknowledged default grant is invalid in the current region', async () => {
+    mocks.hosted = false;
+    const settings = new Map<string, string>([
+      ['analytics_banner_seen', 'true'],
+      ['analytics_consent', 'true'],
+      ['analytics_consent_version', '3'],
+      ['analytics_consent_basis', 'default'],
+    ]);
+    mocks.getSetting.mockImplementation(async (key: string) => settings.get(key) ?? null);
+    mocks.setSetting.mockImplementation(async (key: string, value: string) => {
+      settings.set(key, value);
+    });
+    const decision = resolveConsentPolicy({
+      surface: 'desktop',
+      regime: 'opt_in',
+      storedConsent: settings.get('analytics_consent') ?? null,
+      storedVersion: settings.get('analytics_consent_version') ?? null,
+      storedBasis: settings.get('analytics_consent_basis') ?? null,
+    });
+    expect(decision).toEqual({
+      enabled: false,
+      needsDisclosure: true,
+      consent: null,
+      version: null,
+    });
+    mocks.readAnalyticsConsentPolicy.mockResolvedValue(decision);
+    renderHook(() => useAppStartup(startupOptions()));
+    await waitFor(() =>
+      expect(mocks.addRichToast).toHaveBeenCalledWith(
+        expect.objectContaining({ definition: 'data-privacy-opt-in' })
+      )
+    );
+    expect(mocks.failClosedAnalyticsForSession).toHaveBeenCalled();
+    expect(mocks.setAnalyticsConsent).not.toHaveBeenCalled();
+    expect(mocks.optInAnalytics).not.toHaveBeenCalled();
+    expect(mocks.optOutAnalytics).not.toHaveBeenCalled();
+    expect(settings.get('analytics_banner_seen')).toBe('true');
+    expect(settings.get('analytics_consent')).toBe('true');
+    expect(settings.get('analytics_consent_basis')).toBe('default');
+  });
+
+  it('remembers a dismissed opt-in prompt across startup without granting consent', async () => {
+    mocks.hosted = false;
+    const settings = new Map<string, string>();
+    mocks.getSetting.mockImplementation(async (key: string) => settings.get(key) ?? null);
+    mocks.setSetting.mockImplementation(async (key: string, value: string) => {
+      settings.set(key, value);
+    });
+    mocks.readAnalyticsConsentPolicy.mockResolvedValue({
+      enabled: false,
+      needsDisclosure: true,
+      consent: null,
+      version: null,
+    });
+    const launch = () => {
+      const options = startupOptions();
+      return renderHook(() => useAppStartup(options));
+    };
+    const first = launch();
+    await waitFor(() => expect(mocks.addRichToast).toHaveBeenCalled());
+    const notice = mocks.addRichToast.mock.calls[0][0];
+    expect(notice.definition).toBe('data-privacy-opt-in');
+    await notice.onDismiss?.();
+    first.unmount();
+    vi.clearAllMocks();
+    launch();
+    await waitFor(() => expect(mocks.failClosedAnalyticsForSession).toHaveBeenCalled());
+    expect(mocks.addRichToast).not.toHaveBeenCalled();
+    expect(mocks.optInAnalytics).not.toHaveBeenCalled();
+    expect(mocks.optOutAnalytics).not.toHaveBeenCalled();
+  });
+
+  it('honors an explicit sharing choice made before the notice was remembered', async () => {
+    mocks.hosted = false;
+    mocks.getSetting.mockImplementation(async (key: string) =>
+      key === 'analytics_consent_basis'
+        ? 'explicit'
+        : key === 'privacy_policy_update_seen'
+          ? '2026-10-31'
+          : null
+    );
+    mocks.readAnalyticsConsentPolicy.mockResolvedValue({
+      enabled: true,
+      needsDisclosure: false,
+      consent: 'true',
+      version: '3',
+    });
+    const options = startupOptions();
+    renderHook(() => useAppStartup(options));
+    await waitFor(() =>
+      expect(mocks.setAnalyticsConsent).toHaveBeenCalledWith(true, {
+        resumeExistingEpisode: true,
+      })
+    );
+    expect(mocks.addRichToast).not.toHaveBeenCalled();
+  });
+
   it('keeps an explicit opt-out without notices', async () => {
     mocks.hosted = false;
     mocks.readAnalyticsConsentPolicy.mockResolvedValue({
@@ -217,5 +315,35 @@ describe('hosted versus desktop startup analytics', () => {
     await waitFor(() => expect(mocks.failClosedAnalyticsForSession).toHaveBeenCalled());
     expect(mocks.setAnalyticsConsent).not.toHaveBeenCalled();
     expect(mocks.addRichToast).not.toHaveBeenCalled();
+  });
+
+  it('reaches ready state even when useAppStartup runs before project collection restoration', async () => {
+    mocks.hosted = false;
+    mocks.readAnalyticsConsentPolicy.mockResolvedValue(null);
+    const optionalSetupStarted = { current: false };
+    const { result } = renderHook(() => {
+      const [startupState, dispatchStartup] = useReducer(reduceAppStartupState, undefined, () =>
+        createInitialAppStartupState(false)
+      );
+      useAppStartup({
+        startupState,
+        dispatchStartup,
+        workspaceLoading: false,
+        workspaceError: null,
+        optionalSetupStarted,
+        getDevTestWindow: () => null,
+        devScenarioRuntimeEnabled: false,
+        devScenarioReplayEpoch: 0,
+        getE2E: () => ({}),
+      });
+      useEffect(() => {
+        if (startupState.phase === 'restoring-library' && !startupState.projectCollectionRestored) {
+          dispatchStartup({ type: 'project-collection-restored' });
+        }
+      }, [startupState]);
+      return startupState;
+    });
+
+    await waitFor(() => expect(result.current).toEqual({ phase: 'ready' }));
   });
 });

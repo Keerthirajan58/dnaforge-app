@@ -1,5 +1,5 @@
 import { serviceManager } from '../services/service-manager';
-import { configureRendererSidecarApiClient } from '../services/sidecar-session';
+import { configureApiClient } from '@waypoint/api-client';
 import { waitForWorkspaceSyncDatabase } from '../db/workspace-sync-retry';
 import type { PlatformBridge } from './types';
 import type { PrepackedAnnotationSceneLoadInput } from '@waypoint/genome-renderer';
@@ -74,10 +74,24 @@ export function initPlatform(): Promise<PlatformBridge> {
       const mod = await import('./browser-mock');
       bridge = mod.browserMockBridge;
     }
-    const apiUrl = await bridge.config.getApiUrl();
-    serviceManager.setBaseUrl(apiUrl);
-    configureRendererSidecarApiClient(apiUrl);
-    console.log(`[Platform] API URL from main process: ${apiUrl}`);
+    let currentApiUrl = await bridge.config.getApiUrl();
+    serviceManager.setBaseUrl(currentApiUrl);
+    configureApiClient({ baseUrl: currentApiUrl });
+    console.log(`[Platform] API URL from main process: ${currentApiUrl}`);
+    if (typeof bridge.on === 'function') {
+      bridge.on('sidecar:status', (status: unknown) => {
+        if (status !== 'ready') return;
+        void bridge.config
+          .getApiUrl()
+          .then((nextApiUrl) => {
+            if (!nextApiUrl || nextApiUrl === currentApiUrl) return;
+            currentApiUrl = nextApiUrl;
+            serviceManager.setBaseUrl(nextApiUrl);
+            configureApiClient({ baseUrl: nextApiUrl });
+          })
+          .catch(() => undefined);
+      });
+    }
 
     _bridge = bridge;
     void warmNativeFileChannels(bridge);

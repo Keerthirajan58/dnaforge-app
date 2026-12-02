@@ -1,3 +1,4 @@
+import { savedFileSourceAgentRequest } from '../shared/saved-file-source-command';
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { z } from 'zod';
@@ -12,6 +13,9 @@ import {
 import type { NativeSequenceWorkingCopyOwner } from './native-sequence-working-copy';
 import { notebookDocumentSchema } from '../shared/notebook-document';
 import type { NativeNotebookWorkingCopyOwner } from './notebook-document-owner';
+import { tableDocumentCommandSchema } from '../shared/table-document-command';
+import type { NativeTableDocumentCommands } from './table-document-commands';
+import { tableDocumentAgentResult } from '../shared/table-document-command-output';
 import { workspaceSearchSchema } from '../shared/workspace-search-owner';
 import { projectHistoryAgentRequestSchema } from '../shared/project-history';
 import { importReviewSchema } from '../shared/import-review-command';
@@ -74,6 +78,14 @@ const commandSchema = z.discriminatedUnion('command', [
     .object({
       ownerInstanceId: identity,
       projectScope: agentProjectScopeSchema,
+      command: z.literal('table.execute'),
+      request: tableDocumentCommandSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ownerInstanceId: identity,
+      projectScope: agentProjectScopeSchema,
       command: z.literal('workspace.search'),
       request: workspaceSearchSchema,
     })
@@ -84,6 +96,14 @@ const commandSchema = z.discriminatedUnion('command', [
       projectScope: agentProjectScopeSchema,
       command: z.literal('project-history.execute'),
       request: projectHistoryAgentRequestSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ownerInstanceId: identity,
+      projectScope: agentProjectScopeSchema,
+      command: z.literal('saved-file-source.execute'),
+      request: savedFileSourceAgentRequest,
     })
     .strict(),
   z
@@ -157,8 +177,10 @@ export async function startNativeDocumentCommandServer(options: {
   fileOwner?: Pick<NativeDocumentDispatcher, 'executeAgent'>;
   sequenceOwner?: Pick<NativeSequenceWorkingCopyOwner, 'execute'>;
   notebookOwner?: Pick<NativeNotebookWorkingCopyOwner, 'executePublic'>;
+  tableOwner?: Pick<NativeTableDocumentCommands, 'execute'>;
   flushFileClients?(): Promise<void>;
-  workspaceCommands?: Pick<ReturnType<typeof createNativeWorkspaceCommands>, 'search' | 'history'>;
+  workspaceCommands?: Pick<ReturnType<typeof createNativeWorkspaceCommands>, 'search' | 'history'> &
+    Partial<Pick<ReturnType<typeof createNativeWorkspaceCommands>, 'savedFileSource'>>;
   importReviews?: Pick<NativeImportReviews, 'executeAgent'>;
   administration?: Pick<AdministrationOwner, 'execute'>;
   getAuthority(): NativeCommandAuthority | null;
@@ -247,6 +269,7 @@ export async function startNativeDocumentCommandServer(options: {
         }
         if (
           body.command === 'workspace.search' ||
+          body.command === 'saved-file-source.execute' ||
           body.command === 'project-history.execute' ||
           body.command === 'import-review.execute' ||
           body.command === 'administration.execute'
@@ -256,6 +279,14 @@ export async function startNativeDocumentCommandServer(options: {
               const receiver = options.workspaceCommands,
                 request = body.request;
               return () => receiver.search(request);
+            }
+            if (
+              body.command === 'saved-file-source.execute' &&
+              options.workspaceCommands?.savedFileSource
+            ) {
+              const run = options.workspaceCommands.savedFileSource,
+                request = body.request;
+              return () => run(request);
             }
             if (body.command === 'project-history.execute' && options.workspaceCommands) {
               const receiver = options.workspaceCommands,
@@ -288,6 +319,24 @@ export async function startNativeDocumentCommandServer(options: {
           assertCurrent();
           accepted = true;
           const result = await run();
+          json(res, 200, { ok: true, ownerInstanceId: authority.ownerInstanceId, result });
+          return;
+        }
+        if (body.command === 'table.execute') {
+          if (!options.tableOwner) {
+            failure(res, 503, 'NATIVE_DOCUMENT_OWNER_UNAVAILABLE', false);
+            return;
+          }
+          if (
+            body.request.kind !== 'resolve' &&
+            body.request.kind !== 'open' &&
+            body.request.kind !== 'list-promotions'
+          )
+            await options.flushFileClients?.();
+          assertCurrent();
+          accepted = true;
+          const result = tableDocumentAgentResult(await options.tableOwner.execute(body.request));
+          assertCurrent();
           json(res, 200, { ok: true, ownerInstanceId: authority.ownerInstanceId, result });
           return;
         }

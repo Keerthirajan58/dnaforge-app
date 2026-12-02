@@ -1,4 +1,5 @@
 import { withUserMessage } from '@waypoint/user-messages';
+import { assertLimsTemporalEdits } from '@waypoint/scientific-artifacts/shared/lims-temporal';
 import { getLimsEntityHistoryInDb } from './lims-entity-history';
 export { getLimsEntityHistoryInDb, queryLimsEntitiesInDb, countLimsEntitiesByKindInDb };
 
@@ -40,11 +41,11 @@ import {
   settleDatabaseRegisteredRecordInTx,
 } from './org-registry-local-mutations';
 
-import { validateSequenceSchemaPropertyFields } from '../shared/sequence-entity-schema';
+import { validateSequenceSchemaPropertyFields } from '@waypoint/scientific-artifacts/shared/sequence-entity-schema';
 import {
   MANAGED_SEQUENCE_DOCUMENT_FIELD,
   readManagedSequenceDocumentRef,
-} from '../shared/managed-sequence-document';
+} from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 import { readNativeSequenceClassificationReview } from './native-sequence-classification-review';
 import { registrySourceEligibilitySql } from './registry-source-eligibility';
 import {
@@ -121,6 +122,7 @@ import {
 import {
   limsEntityFromRow,
   parseLimsSchemaFields,
+  requireSupportedLimsFieldDefinitions,
   serializeLimsSchemaDefinition,
   type DnaSequenceRef,
   type FileDnaSequenceRef,
@@ -170,7 +172,7 @@ import {
   type LimsEntityHistoryInput,
   type LimsSchemaRevisionRow,
   type LimsBackfillRegistryIdsResult,
-} from '../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 
 import {
   backfillLimsRegistryIdsInDb as backfillLimsRegistryIdsCoreInDb,
@@ -186,6 +188,7 @@ import {
   registerLimsEntityInsideTx,
   resetLimsRegistryInDb,
   seedLimsBuiltinsInDb,
+  resolveSchemaRevisionForKind,
   setLimsIdSchemeInDb,
   updateLimsEntityInsideTx,
   upsertLimsSchemaProjectionInsideTx,
@@ -331,6 +334,14 @@ export function registerLimsEntityInDb(
   input: LimsRegisterEntityInput
 ): LimsEntity {
   seedLimsBuiltinsInDb(db);
+  if (!input.id || !db.prepare('SELECT 1 FROM lims_entity WHERE id=?').get(input.id)) {
+    const fields = input.schemaSnapshot
+      ? requireSupportedLimsFieldDefinitions(input.schemaSnapshot.fields)
+      : parseLimsSchemaFields(
+          resolveSchemaRevisionForKind(db, input.kind, input.schemaRevisionId).fieldsJson
+        ).fields;
+    assertLimsTemporalEdits(input.fields, fields);
+  }
   const entity = db.transaction(() => registerLimsEntityInsideTx(db, input))();
   materializeLimsGitExportForWorkspaceIds(db, [entity.workspaceId]);
   return entity;

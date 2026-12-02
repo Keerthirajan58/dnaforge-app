@@ -7,42 +7,47 @@ import {
   importGenomeSourcesOutputSchema,
   configureIndexedTrackOutputSchema,
   composeIndexedTrackViewOutputSchema,
-} from '../../ai/public/tools/genome-output-schemas';
+} from '../../ai/tools/genome-output-schemas';
 import {
   CREATE_REFERENCE_TOOL_DESCRIPTION,
   createCreateReferenceTool,
   createReferenceSchema,
-} from '../../ai/public/tools/create-reference';
+} from '../../ai/tools/create-reference';
 import {
   createInspectIndexedCurrentViewTool,
   inspectIndexedCurrentViewSchema,
-} from '../../ai/public/tools/inspect-indexed-current-view';
+} from '../../ai/tools/inspect-indexed-current-view';
 import {
   createInspectReferenceIntervalTool,
   inspectReferenceIntervalSchema,
-} from '../../ai/public/tools/inspect-reference-interval';
+} from '../../ai/tools/inspect-reference-interval';
 import {
   createSetIndexedCurrentViewTool,
   setIndexedCurrentViewSchema,
-} from '../../ai/public/tools/set-indexed-current-view';
+} from '../../ai/tools/set-indexed-current-view';
 import {
   addIndexedBigWigUrlSchema,
   createAddIndexedBigWigUrlTool,
-} from '../../ai/public/tools/add-indexed-bigwig-url';
+} from '../../ai/tools/add-indexed-bigwig-url';
 import {
   createImportGenomeSourcesTool,
   importGenomeSourcesSchema,
-} from '../../ai/public/tools/import-genome-sources';
+} from '../../ai/tools/import-genome-sources';
 import {
   configureIndexedTrackSchema,
   createConfigureIndexedTrackTool,
-} from '../../ai/public/tools/configure-indexed-track';
+} from '../../ai/tools/configure-indexed-track';
 import {
   composeIndexedTrackViewSchema,
   createComposeIndexedTrackViewTool,
-} from '../../ai/public/tools/compose-indexed-track-view';
+} from '../../ai/tools/compose-indexed-track-view';
 import { resultSdkRendererTool, defineRendererToolCatalog } from './types';
 import { createTrackViewsTool } from '../../ai/public/tools/track-views';
+import {
+  createSequenceDataLayersTool,
+  sequenceDataLayersToolSchema,
+  sequenceDataLayersOutputSchema,
+} from '../../ai/public/tools/sequence-data-layers';
 import {
   trackViewToolRequestSchema,
   trackViewCommandResultSchema,
@@ -53,6 +58,28 @@ import {
 } from './helpers';
 
 export const genomesTools = defineRendererToolCatalog({
+  sequence_data_layers: {
+    name: 'sequence_data_layers',
+    description:
+      'Inspect exact sequence revisions, map user CSV measurements by explicit coordinates or stable annotation IDs, and save reusable data layers. Reports unmatched and ambiguous rows. Dataset snapshots and mappings survive reopening and are independent of the viewer. Select named scientific palettes with presentation.style.colorScale.paletteId; use colors only for custom RGB scales.',
+    shape: 'app-action',
+    required_capabilities: ['read-workspace', 'read-sequences'],
+    conditional_required_capabilities: ['create-entity', 'write-workspace'],
+    audit_required: true,
+    effects: ['read-only', 'mutating'],
+    requiresWorkspace: true,
+    conditionallyRequiresWorkspace: false,
+    exposure: { kind: 'shared' },
+    inputSchema: sequenceDataLayersToolSchema,
+    outputSchema: sequenceDataLayersOutputSchema,
+    execution: resultSdkRendererTool((context) => createSequenceDataLayersTool(context.folders)),
+    resolveInputAuthorization: (input) => ({
+      additionalRequiredCapabilities:
+        (input as { operation?: string })?.operation === 'create'
+          ? ['create-entity', 'write-workspace']
+          : [],
+    }),
+  },
   track_views: {
     name: 'track_views',
     description:

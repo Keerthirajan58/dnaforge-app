@@ -4,7 +4,7 @@ import {
   userMessageWithValues,
   type UserMessageKey,
 } from '@waypoint/user-messages';
-import type { ImportItem } from '../workspace-loader/public/import-wizard-state';
+import type { ImportItem } from '../workspace-loader/import-wizard-state';
 import { sequenceFileTypeForPath } from '@waypoint/sequence-utils/sequence-file-types';
 import { importReadiness, IMPORT_READINESS_LABELS } from './import-readiness';
 import type { SequenceImportBlockCode } from '../../shared/workspace-git-types';
@@ -18,6 +18,7 @@ const BLOCK_COPY: Record<SequenceImportBlockCode, UserMessageKey> = {
   non_dna_content: 'import.notDna',
   lossless_conversion_blocked: 'import.losslessBlocked',
   source_too_large: 'import.tooLarge',
+  automatic_split_required: 'import.automaticSplitRequired',
   record_name_conflict: 'import.recordNames',
 };
 
@@ -37,6 +38,8 @@ const RECOVERY_GUIDANCE: Record<SequenceImportBlockCode, string> = {
     'Use the original application to export a GenBank copy that preserves the sequence and its additional data, then select that copy.',
   source_too_large:
     'Export the DNA records as separate, smaller GenBank files in the original application, then import those files.',
+  automatic_split_required:
+    'Use Add → DNA sequences → Import to review the records before importing them as separate sequences.',
   record_name_conflict:
     'Give the records distinct names in the original application, then export and select the file again.',
 };
@@ -85,15 +88,19 @@ export function ImportItemExplanation({ item }: { item: ImportItem }) {
               })
             : toUserMessage(
                 item.block.message,
-                item.block.reasonCode ? BLOCK_COPY[item.block.reasonCode] : 'import.readFailed'
+                item.block.kind === 'sequence-preview-failed' && item.block.reasonCode
+                  ? BLOCK_COPY[item.block.reasonCode]
+                  : 'import.readFailed'
               )}
         </p>
         <p data-testid="import-recovery-guidance" className="mt-1 text-fg-muted">
           {item.block.kind === 'multi-record-fasta'
             ? 'For multiple DNA records, use Add → DNA sequences → Import. For other sequences, select a single-record file.'
-            : item.block.reasonCode
-              ? RECOVERY_GUIDANCE[item.block.reasonCode]
-              : 'Check this file in the original application, then select a supported DNA source. The reason above must be resolved before it can be imported.'}
+            : item.block.kind === 'unreadable-source'
+              ? 'Check that the source is accessible, then select it again.'
+              : item.block.reasonCode
+                ? RECOVERY_GUIDANCE[item.block.reasonCode]
+                : 'Check this file in the original application, then select a supported DNA source. The reason above must be resolved before it can be imported.'}
         </p>
       </div>
     );

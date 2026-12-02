@@ -28,7 +28,7 @@ import { formatTimeAgo } from './MessageFormatting';
 
 const PANEL_MARGIN_PX = 9;
 const VIEWPORT_INSET_PX = 16;
-const PANEL_WIDTH_PX = 320;
+const HEADER_ACTION_SPACE_PX = 44;
 
 interface RenameEdit {
   conversationId: string;
@@ -79,13 +79,22 @@ export function ChatHistorySurface({
   onPinnedLayoutChange,
   onPause,
 }: ChatHistorySurfaceProps) {
-  const approvalConversationId = useDestructiveConfirmStore(
-    (state) => state.request?.conversationId ?? null
-  );
-  const questionConversationId = useAgentUserInputStore(
-    (state) => state.request?.conversationId ?? null
-  );
-  const waitingConversationId = questionConversationId || approvalConversationId;
+  const approvalQueue = useDestructiveConfirmStore((state) => state.queue);
+  const questionQueue = useAgentUserInputStore((state) => state.queue);
+  const waitingConversationIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const item of questionQueue) {
+      if (item.conversationId && !ids.includes(item.conversationId)) ids.push(item.conversationId);
+    }
+    for (const item of approvalQueue) {
+      if (item.conversationId && !ids.includes(item.conversationId)) ids.push(item.conversationId);
+    }
+    return ids;
+  }, [approvalQueue, questionQueue]);
+  const waitingConversationId =
+    waitingConversationIds.find((id) => id !== viewConversationId) ??
+    waitingConversationIds[0] ??
+    null;
   const anotherChatIsWaiting = Boolean(
     waitingConversationId && waitingConversationId !== viewConversationId
   );
@@ -100,7 +109,9 @@ export function ChatHistorySurface({
   const [focusOpen, setFocusOpen] = useState(false);
   const [hoverSuppressed, setHoverSuppressed] = useState(false);
   const [titleExpanded, setTitleExpanded] = useState(false);
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const [position, setPosition] = useState<{ left: number; top: number; maxWidth: number } | null>(
+    null
+  );
   const [search, setSearch] = useState('');
   const filterDirty = useRef(false);
   const filterEditPane = useRef<string | null>(null);
@@ -240,12 +251,7 @@ export function ChatHistorySurface({
       typeof ResizeObserver === 'function' ? new ResizeObserver(() => updatePosition()) : null;
     const updatePosition = (): void => {
       const rect = anchor.getBoundingClientRect();
-      const naturalLeft = rect.left + VIEWPORT_INSET_PX - PANEL_MARGIN_PX;
-      const maxLeft = Math.max(
-        VIEWPORT_INSET_PX,
-        window.innerWidth - VIEWPORT_INSET_PX - PANEL_WIDTH_PX
-      );
-      const panelLeft = Math.min(Math.max(naturalLeft, VIEWPORT_INSET_PX), maxLeft);
+      const left = Math.max(rect.left + VIEWPORT_INSET_PX, VIEWPORT_INSET_PX + PANEL_MARGIN_PX);
       const panelHeight = Math.min(576, window.innerHeight - 2 * VIEWPORT_INSET_PX);
       const naturalTop = rect.top + VIEWPORT_INSET_PX - PANEL_MARGIN_PX;
       const maxTop = Math.max(
@@ -254,11 +260,18 @@ export function ChatHistorySurface({
       );
       const panelTop = Math.min(Math.max(naturalTop, VIEWPORT_INSET_PX), maxTop);
       const nextPosition = {
-        left: panelLeft + PANEL_MARGIN_PX,
+        left,
         top: panelTop + PANEL_MARGIN_PX,
+        maxWidth: Math.max(
+          0,
+          Math.min(rect.right, window.innerWidth) - left - HEADER_ACTION_SPACE_PX
+        ),
       };
       setPosition((current) =>
-        current && current.left === nextPosition.left && current.top === nextPosition.top
+        current &&
+        current.left === nextPosition.left &&
+        current.top === nextPosition.top &&
+        current.maxWidth === nextPosition.maxWidth
           ? current
           : nextPosition
       );
@@ -695,7 +708,7 @@ export function ChatHistorySurface({
         {filteredConversations.map((conversation) => (
           <div
             key={conversation.id}
-            className={`group relative transition-colors hover:bg-bg-muted ${
+            className={`group relative transition-colors wp-interactive ${
               conversation.id === viewConversationId ? 'bg-accent/10' : ''
             }`}
             data-testid="conversation-item"
@@ -814,7 +827,7 @@ export function ChatHistorySurface({
                     });
                     updateFailedRename(conversation.id, null);
                   }}
-                  className="p-1 text-fg-muted transition-colors hover:text-fg"
+                  className="p-1 text-fg-muted transition-colors wp-interactive"
                   title="Rename conversation"
                   data-testid="ai-rename-button"
                 >
@@ -899,7 +912,7 @@ export function ChatHistorySurface({
   return createPortal(
     <div
       data-analytics-block
-      className="ph-no-capture fixed z-30 flex max-w-[calc(100vw-2rem)] items-start gap-2"
+      className="ph-no-capture fixed z-30 flex items-start gap-2"
       style={position}
       data-testid="ai-history-launcher"
       onPointerDownCapture={onRequestPanelFocus}
@@ -969,7 +982,7 @@ export function ChatHistorySurface({
             });
             setPinned(!pinned);
           }}
-          className={`absolute left-0 top-0 z-10 inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors hover:bg-bg-muted hover:text-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${
+          className={`absolute left-0 top-0 z-10 inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors wp-interactive hover:text-accent ${
             pinned ? 'text-accent' : 'text-fg-muted'
           }`}
           title={
@@ -1006,6 +1019,9 @@ export function ChatHistorySurface({
           <div data-testid="ai-history-hover-surface">
             <div
               className="-m-[9px] flex max-h-[min(72vh,34rem)] w-80 flex-col overflow-hidden rounded-xl border border-border bg-bg-subtle shadow-lg"
+              style={{
+                maxWidth: `calc(100vw - ${position.left + VIEWPORT_INSET_PX - PANEL_MARGIN_PX}px)`,
+              }}
               data-testid="ai-history-panel"
               data-history-mode={mode}
               aria-label="Conversation sidebar"
@@ -1041,7 +1057,7 @@ export function ChatHistorySurface({
               <button
                 type="button"
                 onClick={() => void handleNewConversation()}
-                className="mx-2 mt-0.5 flex h-8 flex-shrink-0 items-center gap-2 rounded-md px-2 text-left text-[13px] font-semibold leading-4 text-fg transition-colors hover:bg-bg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
+                className="mx-2 mt-0.5 flex h-8 flex-shrink-0 items-center gap-2 rounded-md px-2 text-left text-[13px] font-semibold leading-4 text-fg transition-colors wp-interactive "
                 title="New conversation"
                 aria-label="New conversation"
                 data-testid="ai-new-conversation-button"
@@ -1102,7 +1118,7 @@ export function ChatHistorySurface({
         <button
           type="button"
           onClick={() => void handleNewConversation()}
-          className="inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-bg-muted hover:text-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+          className="inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors wp-interactive hover:text-accent "
           title="New conversation"
           aria-label="New conversation"
           data-testid="ai-new-conversation-button"

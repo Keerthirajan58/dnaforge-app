@@ -1,3 +1,11 @@
+import { comparisonColumnX, comparisonPlot, type ComparisonHit } from '@waypoint/genome-renderer';
+import {
+  comparisonCameraForTargetViewport,
+  comparisonTargetViewport,
+} from '../comparison-projection-navigation';
+import type { ComparisonProjectionProps } from './comparison-projection-props';
+import type { ContactProjectionProps } from './contact-projection-props';
+import { contactCellRect, contactPlotRect, type ContactHit } from '@waypoint/genome-renderer';
 import { usePresentationListener } from '../../../presentation/PresentationSurface';
 import {
   toUserMessage,
@@ -16,6 +24,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type RefObject,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 
@@ -29,6 +38,7 @@ import {
   type AnnotationFlatPresentationSnapshot,
   type AnnotationResidentPagePublication,
   genomeFeatures,
+  resolveAnnotationDataColors,
   IndexedPixiLinearRenderer,
   readHitIdentityKey,
   type Feature,
@@ -41,6 +51,8 @@ import {
   pileupReadQualityGradientCss,
 } from '@waypoint/genome-renderer';
 
+import { READ_HOVER_FILTERS, READ_SELECTION_FILTERS } from './read-hover-surface';
+import { useReadHoverSurface } from './use-read-hover-surface';
 import { cdsRegionHoverLine } from '@waypoint/workspace-editor/codon-hover-tooltip-lines';
 
 import { CheckIcon, CopyIcon, XIcon } from '../../../components/icons/glyphs';
@@ -68,6 +80,13 @@ export type IndexedGenomeSelectionChangeHandler = NonNullable<
 >;
 
 export interface IndexedGenomeTileNativeMapHandle {
+  getComparisonCamera: PixiMapHandle['getComparisonCamera'];
+  setComparisonCamera: PixiMapHandle['setComparisonCamera'];
+  getComparisonSelection: () => ComparisonHit | null;
+  getContactCamera: PixiMapHandle['getContactCamera'];
+  setContactCamera: PixiMapHandle['setContactCamera'];
+  getContactSelection: () => ContactHit | null;
+
   setViewport: (range: { start: number; end: number }) => { start: number; end: number } | null;
 
   requestRender: PixiMapHandle['requestRender'];
@@ -100,7 +119,11 @@ export interface IndexedGenomeTileNativeMapHandle {
   ) => boolean;
 }
 
-export interface IndexedGenomeTileNativeMapProps {
+export interface IndexedGenomeTileNativeMapProps
+  extends ContactProjectionProps, ComparisonProjectionProps {
+  annotationColorsByIdentity?: ReadonlyMap<string, string>;
+  annotationSourceBindings?: readonly import('@waypoint/genome-renderer/pure').SourceAnnotationAliasBindingV1[];
+  missingAnnotationColor?: string;
   genome: Genome;
 
   themeMode: NonNullable<UseIndexedPixiMapOptions['themeMode']>;
@@ -127,6 +150,7 @@ export interface IndexedGenomeTileNativeMapProps {
 
   allowSparseCanvasCrop?: boolean;
   hasQuantitativeTracks?: boolean;
+  hasPileupTracks?: boolean;
 
   canvasLayoutKey?: string;
   geometryHeight?: number;
@@ -176,6 +200,13 @@ export const IndexedGenomeTileNativeMap = memo(
       const presentationEvents = usePresentationListener();
 
       const {
+        comparisonProjection,
+        comparisonCamera,
+        onComparisonCameraChange,
+        contactProjection,
+        contactCamera,
+        contactUnit,
+        onContactCameraChange,
         genome,
         themeMode,
         compiledBroadSurfaceRequirement,
@@ -186,6 +217,9 @@ export const IndexedGenomeTileNativeMap = memo(
         sequenceWindow,
         annotationChangeDecorations,
         sequencePresentation,
+        annotationColorsByIdentity,
+        annotationSourceBindings,
+        missingAnnotationColor,
         showResidueNumbers,
         hoveredCodon,
         selectedCodons,
@@ -195,6 +229,7 @@ export const IndexedGenomeTileNativeMap = memo(
         height,
         allowSparseCanvasCrop = true,
         hasQuantitativeTracks = false,
+        hasPileupTracks = false,
         canvasLayoutKey,
         geometryHeight,
         width,
@@ -226,6 +261,43 @@ export const IndexedGenomeTileNativeMap = memo(
         return genomeFeatures(genome);
       }, [annotationPresentationSnapshot, genome]);
       const featureById = useMemo(() => new Map(features.map((f) => [f.id, f])), [features]);
+      const dataSequencePresentation = useMemo(
+        () =>
+          annotationColorsByIdentity
+            ? {
+                ...sequencePresentation,
+                annotationDataColors: {
+                  sourceBindings: annotationSourceBindings,
+                  colors: new Map(
+                    [...annotationColorsByIdentity].map(([id, color]) => [
+                      id,
+                      Number.parseInt(color.slice(1), 16),
+                    ])
+                  ),
+                  missingColor: missingAnnotationColor
+                    ? Number.parseInt(missingAnnotationColor.slice(1), 16)
+                    : undefined,
+                },
+                annotationColors: resolveAnnotationDataColors(
+                  annotationResidentPagePublication?.pages.flatMap((page) => page.features) ??
+                    features,
+                  annotationColorsByIdentity,
+                  missingAnnotationColor
+                ),
+                annotationUnchangedColor: missingAnnotationColor
+                  ? Number.parseInt(missingAnnotationColor.slice(1), 16)
+                  : undefined,
+              }
+            : sequencePresentation,
+        [
+          sequencePresentation,
+          features,
+          annotationResidentPagePublication,
+          annotationColorsByIdentity,
+          annotationSourceBindings,
+          missingAnnotationColor,
+        ]
+      );
       const [canvasDrawingHeight, setCanvasDrawingHeight] = useState(height);
       const canvasContentHeightRef = useRef<number | null>(null);
       const genomeIdentity = genome.sourceIdentity ?? genome.name;
@@ -279,6 +351,18 @@ export const IndexedGenomeTileNativeMap = memo(
       const highlightRange = useMemo<[number, number] | null>(() => null, []);
 
       const [hover, setHover] = useState<HoverFeatureInfo | null>(null);
+      const [comparisonHover, setComparisonHover] = useState<ComparisonHit | null>(null);
+      const [comparisonSelection, setComparisonSelection] = useState<ComparisonHit | null>(null);
+      useEffect(() => {
+        setComparisonHover(null);
+        setComparisonSelection(null);
+      }, [comparisonProjection?.id]);
+      const [contactHover, setContactHover] = useState<ContactHit | null>(null);
+      const [contactSelection, setContactSelection] = useState<ContactHit | null>(null);
+      useEffect(() => {
+        setContactHover(null);
+        setContactSelection(null);
+      }, [contactProjection?.id]);
       const [hoveredMutation, setHoveredMutation] = useState<CodonMutationInfo | undefined>();
       const handleCodonHover = useCallback<NonNullable<UseIndexedPixiMapOptions['onCodonHover']>>(
         (codon) => {
@@ -463,10 +547,18 @@ export const IndexedGenomeTileNativeMap = memo(
 
       const pixelRatio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
       const { containerRef, handle } = useIndexedPixiMap({
+        comparisonProjection,
+        onComparisonHover: setComparisonHover,
+        onComparisonClick: setComparisonSelection,
+        onComparisonCameraChange: interactionEnabled ? onComparisonCameraChange : undefined,
+        contactProjection,
+        onContactHover: setContactHover,
+        onContactClick: setContactSelection,
+        onContactCameraChange: interactionEnabled ? onContactCameraChange : undefined,
         genome,
         antialias: hasQuantitativeTracks,
         resolution: hasQuantitativeTracks ? pixelRatio : Math.min(1.5, pixelRatio),
-        minimumFrameIntervalMs: hasQuantitativeTracks ? 0 : 13,
+        minimumFrameIntervalMs: hasQuantitativeTracks || hasPileupTracks ? 0 : 13,
         capCanvasToProvidedHeight: true,
 
         hiddenMapIdlePolicy: 'short-timeout',
@@ -478,7 +570,7 @@ export const IndexedGenomeTileNativeMap = memo(
         annotationSearchFocusFeature,
         sequenceWindow,
         annotationChangeDecorations,
-        sequencePresentation,
+        sequencePresentation: dataSequencePresentation,
         showResidueNumbers,
         hoveredCodon,
         selectedCodons,
@@ -512,6 +604,30 @@ export const IndexedGenomeTileNativeMap = memo(
         syncViewportRangeOnCameraScroll,
       });
 
+      useLayoutEffect(() => {
+        if (
+          !comparisonProjection ||
+          !comparisonCamera ||
+          comparisonCamera.projectionId !== comparisonProjection.id
+        )
+          return;
+        const current = handle.getComparisonCamera();
+        if (JSON.stringify(current) !== JSON.stringify(comparisonCamera))
+          handle.setComparisonCamera(comparisonCamera);
+      }, [comparisonCamera, comparisonProjection, handle]);
+
+      useLayoutEffect(() => {
+        if (
+          !contactProjection ||
+          !contactCamera ||
+          contactCamera.projectionId !== contactProjection.id
+        )
+          return;
+        const current = handle.getContactCamera();
+        if (JSON.stringify(current) !== JSON.stringify(contactCamera))
+          handle.setContactCamera(contactCamera);
+      }, [contactCamera, contactProjection, handle]);
+
       useEffect(
         () =>
           handle.subscribeToPresentedFrames(() => {
@@ -528,7 +644,7 @@ export const IndexedGenomeTileNativeMap = memo(
 
       const handleReadOverlayPointerUp = useCallback(
         (event: ReactPointerEvent<HTMLDivElement>) => {
-          if (event.button > 0) return;
+          if (contactProjection || comparisonProjection || event.button > 0) return;
           if (
             event.target instanceof Element &&
             event.target.closest('[data-testid="indexed-read-details"]')
@@ -576,7 +692,7 @@ export const IndexedGenomeTileNativeMap = memo(
 
           handleReadClick(hit);
         },
-        [containerRef, handle, handleReadClick, readHover]
+        [comparisonProjection, contactProjection, containerRef, handle, handleReadClick, readHover]
       );
 
       const pinnedReadIdentity = pinnedRead ? readHitIdentityKey(pinnedRead.hit) : null;
@@ -592,22 +708,70 @@ export const IndexedGenomeTileNativeMap = memo(
         }
       }, [hoveredReadIdentity, readHover, readSourcesByTrackId]);
 
+      const { getLinearRenderer, subscribeToPresentedFrames, requestRender } = handle;
+      const readMarkerRef = useRef<HTMLDivElement>(null);
+      const currentReadRef = useRef(readHover);
+      const readSurface = useReadHoverSurface(containerRef, Boolean(readSourcesByTrackId?.size));
+      const foreground = pinnedRead ? null : readSurface;
+      const nativeFilter = READ_HOVER_FILTERS[themeMode];
+
+      useLayoutEffect(() => {
+        currentReadRef.current = readHover;
+      }, [readHover]);
+
+      useLayoutEffect(() => {
+        if (readSurface) readSurface.canvas.style.visibility = 'hidden';
+        const marker = readMarkerRef.current;
+        if (marker) marker.style.backdropFilter = foreground ? 'none' : nativeFilter;
+      }, [hoveredReadIdentity, readSurface, foreground, nativeFilter]);
+
       useEffect(() => {
         if (!hoveredReadIdentity) return;
-        return handle.subscribeToPresentedFrames(() => {
-          const renderer = handle.getLinearRenderer();
-          if (!renderer) return;
-          setReadHover((current) => {
-            if (!current || readHitIdentityKey(current) !== hoveredReadIdentity) return current;
-            const located = renderer.locateRead(current);
-            if (!located || !pointInsideRead(current.screenX, current.screenY, located))
-              return null;
-            return sameReadScreenGeometry(current, located)
-              ? current
-              : { ...located, screenX: current.screenX, screenY: current.screenY };
-          });
+        const unsubscribe = subscribeToPresentedFrames(() => {
+          const current = currentReadRef.current;
+          const renderer = getLinearRenderer();
+          if (!current || !renderer || readHitIdentityKey(current) !== hoveredReadIdentity) return;
+          const located = renderer.locateRead(current);
+          const marker = readMarkerRef.current;
+          if (!located || !pointInsideRead(current.screenX, current.screenY, located)) {
+            if (foreground) foreground.canvas.style.visibility = 'hidden';
+            setReadHover((latest) => (latest === current ? null : latest));
+            return;
+          }
+          if (marker && foreground) {
+            const canvas = containerRef.current?.querySelector<HTMLCanvasElement>(
+              ':scope > canvas:not([data-read-hover-surface])'
+            );
+            const painted =
+              canvas &&
+              canvas.offsetLeft === 0 &&
+              canvas.offsetTop === 0 &&
+              foreground.paint(canvas, located.bodyRect, themeMode, READ_MARKUP_RADIUS);
+            if (painted && canvas.nextElementSibling !== foreground.canvas) {
+              foreground.canvas.dataset.readHoverSurface = '';
+              foreground.canvas.style.zIndex = '92';
+              canvas.after(foreground.canvas);
+            }
+            marker.style.backdropFilter = painted ? 'none' : nativeFilter;
+            if (!painted) foreground.canvas.style.visibility = 'hidden';
+          }
+          if (!sameReadScreenGeometry(current, located)) {
+            const anchored = { ...located, screenX: current.screenX, screenY: current.screenY };
+            setReadHover((latest) => (latest === current ? anchored : latest));
+          }
         });
-      }, [handle, hoveredReadIdentity]);
+        if (foreground) requestRender();
+        return unsubscribe;
+      }, [
+        containerRef,
+        foreground,
+        getLinearRenderer,
+        hoveredReadIdentity,
+        nativeFilter,
+        requestRender,
+        subscribeToPresentedFrames,
+        themeMode,
+      ]);
 
       useEffect(() => {
         if (!pinnedRead) return;
@@ -722,6 +886,12 @@ export const IndexedGenomeTileNativeMap = memo(
       useImperativeHandle(
         ref,
         () => ({
+          getComparisonCamera: () => handle.getComparisonCamera(),
+          setComparisonCamera: (camera) => handle.setComparisonCamera(camera),
+          getComparisonSelection: () => handle.getState()?.selectedComparison ?? null,
+          getContactCamera: () => handle.getContactCamera(),
+          setContactCamera: (camera) => handle.setContactCamera(camera),
+          getContactSelection: () => handle.getState()?.selectedContact ?? null,
           requestRender: () => handle.requestRender(),
           subscribeToPresentedFrames: (listener) => handle.subscribeToPresentedFrames(listener),
           subscribeToCurrentGenomeFrames: (listener) =>
@@ -731,22 +901,69 @@ export const IndexedGenomeTileNativeMap = memo(
           schedulePostPresentWork: (work) => handle.schedulePostPresentWork(work),
           setViewport: (range) => {
             if (!interactionEnabledRef.current) return null;
+            if (contactProjection) {
+              const current = handle.getContactCamera();
+              if (
+                current &&
+                Math.floor(current.xStart) === Math.floor(range.start) &&
+                Math.ceil(current.xEnd) === Math.ceil(range.end)
+              )
+                return { start: current.xStart, end: current.xEnd };
+            }
+            if (comparisonProjection) {
+              const current = handle.getComparisonCamera();
+              const currentRange =
+                current && comparisonTargetViewport(comparisonProjection, current);
+              if (
+                currentRange &&
+                Math.abs(currentRange.start - range.start) < 1 &&
+                Math.abs(currentRange.end - range.end) < 1
+              )
+                return currentRange;
+              const camera = comparisonCameraForTargetViewport(comparisonProjection, range);
+              if (!camera) return null;
+              const committed = handle.setComparisonCamera(camera);
+              return committed ? comparisonTargetViewport(comparisonProjection, committed) : null;
+            }
             return handle.setCameraViewport(range.start, range.end);
           },
-          getViewCenter: () => handle.getViewCenter(),
-          getViewportRange: () => handle.getViewportRange(),
+          getViewCenter: () => {
+            if (!comparisonProjection) return handle.getViewCenter();
+            const camera = handle.getComparisonCamera();
+            if (!camera) return null;
+            const range = comparisonTargetViewport(comparisonProjection, camera);
+            return range ? (range.start + range.end) / 2 : null;
+          },
+          getViewportRange: () => {
+            if (!comparisonProjection) return handle.getViewportRange();
+            const camera = handle.getComparisonCamera();
+            return camera ? comparisonTargetViewport(comparisonProjection, camera) : null;
+          },
           setViewCenter: (centerBp: number) => {
             if (!interactionEnabledRef.current) return;
+            if (comparisonProjection) {
+              const current = handle.getComparisonCamera();
+              const range = current && comparisonTargetViewport(comparisonProjection, current);
+              const span = range ? range.end - range.start : 1;
+              const camera = comparisonCameraForTargetViewport(comparisonProjection, {
+                start: centerBp - span / 2,
+                end: centerBp + span / 2,
+              });
+              if (camera) handle.setComparisonCamera(camera);
+              return;
+            }
             handle.setViewCenter(centerBp);
           },
           setSelection: (startPos: number | null, endPos: number | null) => {
             const state = handle.getState();
-            if (!state) return;
+            if (!state || state.contactProjection || state.comparisonProjection) return;
             state.highlightRange = startPos != null && endPos != null ? [startPos, endPos] : null;
             if (state.highlightRange) state.cursorPosition = null;
             handle.requestRender();
           },
           getSelection: () => {
+            if (handle.getState()?.contactProjection || handle.getState()?.comparisonProjection)
+              return null;
             const range = handle.getState()?.highlightRange;
             return range ? ([range[0], range[1]] as const) : null;
           },
@@ -789,7 +1006,7 @@ export const IndexedGenomeTileNativeMap = memo(
             return true;
           },
         }),
-        [handle]
+        [comparisonProjection, handle]
       );
 
       return (
@@ -800,6 +1017,13 @@ export const IndexedGenomeTileNativeMap = memo(
             .join(' ')}
           data-testid="indexed-genome-webgl-map"
           data-renderer-mode="tile-native-pixi"
+          data-projection={
+            comparisonProjection
+              ? 'aligned-comparison'
+              : contactProjection
+                ? 'contact-matrix'
+                : 'linear'
+          }
           data-feature-count={features.length}
           onPointerUp={handleReadOverlayPointerUp}
           style={{
@@ -814,7 +1038,26 @@ export const IndexedGenomeTileNativeMap = memo(
             maxHeight: '100%',
           }}
         >
-          {hover && hoveredFeature && (
+          {comparisonProjection && (comparisonHover ?? comparisonSelection) && (
+            <ComparisonTooltip
+              projection={comparisonProjection}
+              hit={(comparisonHover ?? comparisonSelection)!}
+              camera={handle.getComparisonCamera()}
+              width={width}
+              height={height}
+            />
+          )}
+          {contactProjection && (contactHover ?? contactSelection) && (
+            <ContactTooltip
+              projection={contactProjection}
+              hit={(contactHover ?? contactSelection)!}
+              camera={handle.getContactCamera()}
+              unit={contactUnit ?? 'contacts'}
+              width={width}
+              height={height}
+            />
+          )}
+          {!contactProjection && !comparisonProjection && hover && hoveredFeature && (
             <FeatureTooltip
               mutationLine={
                 hoveredMutation
@@ -837,7 +1080,9 @@ export const IndexedGenomeTileNativeMap = memo(
               containerHeight={height}
             />
           )}
-          {hoverPreviewRead && <ReadHoverHighlight hit={hoverPreviewRead} themeMode={themeMode} />}
+          {hoverPreviewRead && (
+            <ReadHoverHighlight hit={hoverPreviewRead} markerRef={readMarkerRef} />
+          )}
           {pinnedRead && <ReadSelectionHighlight hit={pinnedRead.hit} themeMode={themeMode} />}
           {hoverPreviewRead && (
             <ReadTooltip
@@ -862,6 +1107,100 @@ export const IndexedGenomeTileNativeMap = memo(
   )
 );
 
+function comparisonLocusLabel(locus: ComparisonHit['target']): string {
+  if (locus.kind === 'base') return `${locus.referenceId}:${(locus.position + 1).toLocaleString()}`;
+  if (locus.kind === 'gap')
+    return `${locus.referenceId} · ${locus.boundary === 0 ? 'gap before base 1' : `gap after base ${locus.boundary.toLocaleString()}`}`;
+  const interval = locus.interval
+    ? ` · ${(locus.interval.start + 1).toLocaleString()}–${locus.interval.end.toLocaleString()}`
+    : '';
+  return `${locus.referenceId} · ${locus.reason}${interval}`;
+}
+
+function ComparisonTooltip({
+  projection,
+  hit,
+  camera,
+  width,
+  height,
+}: {
+  projection: NonNullable<ComparisonProjectionProps['comparisonProjection']>;
+  hit: ComparisonHit;
+  camera: ReturnType<PixiMapHandle['getComparisonCamera']>;
+  width: number;
+  height: number;
+}) {
+  if (!camera || hit.projectionId !== projection.id) return null;
+  const plot = comparisonPlot(width, height);
+  const x = comparisonColumnX(hit.column, camera, plot);
+  const y =
+    hit.side === 'target'
+      ? plot.targetY
+      : hit.side === 'query'
+        ? plot.queryY
+        : (plot.targetY + plot.queryY) / 2;
+  return (
+    <div
+      data-testid="indexed-comparison-tooltip"
+      style={{
+        ...TOOLTIP_STYLE,
+        left: Math.max(4, Math.min(width - 310, x + 12)),
+        top: Math.max(4, Math.min(height - 90, y + 12)),
+      }}
+    >
+      <div>{comparisonLocusLabel(hit.target)}</div>
+      <div>{comparisonLocusLabel(hit.query)}</div>
+      {hit.blockId && (
+        <div>
+          {hit.strand === '-' ? 'Reverse orientation' : 'Forward orientation'} · mapping quality{' '}
+          {hit.mappingQuality}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ContactTooltip({
+  projection,
+  hit,
+  camera,
+  unit,
+  width,
+  height,
+}: {
+  projection: NonNullable<ContactProjectionProps['contactProjection']>;
+  hit: ContactHit;
+  camera: ReturnType<PixiMapHandle['getContactCamera']>;
+  unit: string;
+  width: number;
+  height: number;
+}) {
+  if (!camera || hit.projectionId !== projection.id) return null;
+  const cell = projection.cells.find((cell) => cell.id === hit.cellId);
+  const rect = cell && contactCellRect(cell, camera, contactPlotRect(width, height));
+  if (!rect) return null;
+  return (
+    <div
+      data-testid="indexed-contact-tooltip"
+      style={{
+        ...TOOLTIP_STYLE,
+        left: Math.max(4, Math.min(width - 244, rect.x + rect.width / 2 + 12)),
+        top: Math.max(4, Math.min(height - 85, rect.y + rect.height / 2 + 12)),
+      }}
+    >
+      <div style={{ fontWeight: 600 }}>
+        {hit.value.toLocaleString()} {unit}
+      </div>
+      <div>
+        X · {hit.x.chrom}:{(hit.x.start + 1).toLocaleString()}–{hit.x.end.toLocaleString()}
+      </div>
+      <div>
+        Y · {hit.y.chrom}:{(hit.y.start + 1).toLocaleString()}–{hit.y.end.toLocaleString()}
+      </div>
+    </div>
+  );
+}
+
 const TOOLTIP_STYLE: CSSProperties = {
   position: 'absolute',
   backgroundColor: 'hsl(var(--color-bg-subtle))',
@@ -876,36 +1215,31 @@ const TOOLTIP_STYLE: CSSProperties = {
   maxWidth: 240,
 };
 
+const READ_MARKUP_RADIUS = 2;
+
 const READ_MARKUP_BASE_STYLE: CSSProperties = {
   position: 'absolute',
   pointerEvents: 'none',
   boxSizing: 'border-box',
 };
 
-const LIGHT_READ_HOVER_FILTER = 'brightness(0.82) saturate(2)';
-const DARK_READ_HOVER_FILTER = 'brightness(1.18)';
-const LIGHT_READ_SELECTION_FILTER = LIGHT_READ_HOVER_FILTER;
-const DARK_READ_SELECTION_FILTER = 'brightness(1.1)';
-
 function ReadHoverHighlight({
   hit,
-  themeMode,
+  markerRef,
 }: {
   hit: ReadHitPayload;
-  themeMode: IndexedGenomeTileNativeMapProps['themeMode'];
+  markerRef: RefObject<HTMLDivElement>;
 }) {
-  const hoverFilter = themeMode === 'dark' ? DARK_READ_HOVER_FILTER : LIGHT_READ_HOVER_FILTER;
   return (
     <div
+      ref={markerRef}
       data-testid="indexed-read-hover-highlight"
       data-read-state="hovered"
       style={{
         ...READ_MARKUP_BASE_STYLE,
         zIndex: 92,
-        borderRadius: 2,
+        borderRadius: READ_MARKUP_RADIUS,
         backgroundColor: 'transparent',
-        backdropFilter: hoverFilter,
-        WebkitBackdropFilter: hoverFilter,
         left: hit.bodyRect.left,
         top: hit.bodyRect.top,
         width: hit.bodyRect.width,
@@ -923,8 +1257,7 @@ function ReadSelectionHighlight({
   themeMode: IndexedGenomeTileNativeMapProps['themeMode'];
 }) {
   const trackRect = hit.trackRect ?? hit.bodyRect;
-  const selectionFilter =
-    themeMode === 'dark' ? DARK_READ_SELECTION_FILTER : LIGHT_READ_SELECTION_FILTER;
+  const selectionFilter = READ_SELECTION_FILTERS[themeMode];
   return (
     <div
       data-testid="indexed-read-selection-track-clip"
@@ -944,7 +1277,7 @@ function ReadSelectionHighlight({
         style={{
           ...READ_MARKUP_BASE_STYLE,
           zIndex: 91,
-          borderRadius: 2,
+          borderRadius: READ_MARKUP_RADIUS,
           backgroundColor: 'transparent',
           backdropFilter: selectionFilter,
           WebkitBackdropFilter: selectionFilter,
@@ -1058,7 +1391,7 @@ function ReadDetailsCard(props: {
             aria-label="Close read details"
             title="Close"
             onClick={props.onClose}
-            className="rounded text-fg-muted hover:bg-bg-muted hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+            className="rounded text-fg-muted wp-interactive "
             style={READ_DETAILS_ICON_BUTTON_STYLE}
           >
             <XIcon size={12} />
@@ -1194,8 +1527,8 @@ function ReadDetailsCopyButton({ details }: { details: AlignmentReadDetails }) {
       data-copy-state={copyState}
       data-testid="indexed-read-copy-button"
       onClick={() => void copyDetails()}
-      className={`rounded hover:bg-bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${
-        copyState === 'error' ? 'text-error' : 'text-fg-muted hover:text-fg'
+      className={`rounded wp-interactive ${
+        copyState === 'error' ? 'text-error' : 'text-fg-muted wp-interactive'
       }`}
       style={READ_DETAILS_ICON_BUTTON_STYLE}
     >

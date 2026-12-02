@@ -136,6 +136,18 @@ describe('ui-persistence: sidebar state', () => {
     });
   });
 
+  it.each([1, 2])('restores the workspace for an obsolete terminal view (version %i)', (v) => {
+    localStorage.setItem(
+      'waypoint:sidebar-state',
+      JSON.stringify({ v, activeView: 'terminal', sidebarVisible: false, sidebarWidth: 260 })
+    );
+    expect(readSidebarState()).toEqual({
+      activeView: 'files',
+      sidebarVisible: true,
+      sidebarWidth: 260,
+    });
+  });
+
   it('restores Jobs as a reachable sidebar view', () => {
     writeSidebarState({ activeView: 'jobs', sidebarVisible: false, sidebarWidth: 180 });
     expect(readSidebarState()).toEqual({

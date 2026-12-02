@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -38,7 +39,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Literal, Optional, TypedDict
+from typing import Callable, Iterator, Literal, Optional, TypedDict
 
 try:
     import fcntl
@@ -50,6 +51,7 @@ import numpy as np
 from ..compute_scheduling import prefer_current_thread
 from .dna_coverage_shellout import (
     DnaCoverageError,
+    DnaCoverageNotFoundError,
     coverage_engine_identity,
     run_build_base_layer,
     run_coverage_tile,
@@ -623,44 +625,18 @@ def _clear_depth_summary_memos() -> None:
         _DEPTH_PERCENTILES_MEMO.clear()
 
 
-def genome_wide_depth_scale(
+def _accumulate_depth_histogram(
     resolved: str,
     chroms: list[str],
     resolved_index: Optional[str] = None,
     resolved_reference: Optional[str] = None,
-    percentile: float = 98.0,
-) -> Optional[dict]:
-    """Genome-wide coverage-depth scale reference  Ask 1).
-
-    A STABLE vertical-scale denominator so the histogram height stops moving with
-    scroll position and LOD. We accumulate a depth histogram across every chromosome's
-    cached base layer and return the ``percentile`` depth (outlier-robust, unlike max)
-    plus the true max. Computed once and cached to JSON keyed like the pyramid, so it is
-    free after the first call. Only counts real in-chromosome bins (base layers are
-    zero-padded to BASE_BINS). Note: the base layer is already 8bp-binned, so this is the
-    percentile of 8bp-bin maxes — negligibly higher than per-base and, crucially, the
-    SAME everywhere, which is the whole point.
-    """
-    cache_path = _depth_scale_cache_path(
-        resolved, resolved_index, resolved_reference, percentile
-    )
-    memo_key = str(cache_path) if cache_path is not None else None
-    if memo_key is not None:
-        memoized = _read_depth_summary_memo(_DEPTH_SCALE_MEMO, memo_key)
-        if memoized is not None:
-            return memoized
-    if cache_path is not None and cache_path.exists():
-        try:
-            data = json.loads(cache_path.read_text())
-            if memo_key is not None:
-                _store_depth_summary_memo(_DEPTH_SCALE_MEMO, memo_key, data)
-            return data
-        except Exception:
-            pass
-
+    check_cancelled: Callable[[], None] | None = None,
+) -> Optional[np.ndarray]:
     lengths = cached_reference_lengths(resolved) or {}
     hist: Optional[np.ndarray] = None
     for chrom in chroms:
+        if check_cancelled is not None:
+            check_cancelled()
         path = _base_layer_cache_path(
             resolved, chrom, resolved_index, resolved_reference
         )
@@ -669,6 +645,12 @@ def genome_wide_depth_scale(
         try:
             base = _load_cached_base_layer(path)
         except Exception:
+            logging.getLogger(__name__).warning(
+                "Skipping unreadable coverage base layer cache %s for %s",
+                path,
+                chrom,
+                exc_info=True,
+            )
             continue
         chrom_len = lengths.get(chrom)
         if chrom_len:
@@ -689,7 +671,79 @@ def genome_wide_depth_scale(
             if len(h) < n:
                 h = np.pad(h, (0, n - len(h)))
             hist = hist + h
+    return hist
 
+
+def _read_cached_depth_summary(
+    cache_path: Optional[Path],
+    memo: OrderedDict[str, dict],
+    memo_key: Optional[str],
+) -> Optional[dict]:
+    if memo_key is not None:
+        memoized = _read_depth_summary_memo(memo, memo_key)
+        if memoized is not None:
+            return memoized
+    if cache_path is not None and cache_path.exists():
+        try:
+            data = json.loads(cache_path.read_text())
+            if memo_key is not None:
+                _store_depth_summary_memo(memo, memo_key, data)
+            return data
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Ignoring unreadable coverage depth summary cache %s",
+                cache_path,
+                exc_info=True,
+            )
+    return None
+
+
+def _write_cached_depth_summary(
+    cache_path: Optional[Path],
+    memo: OrderedDict[str, dict],
+    memo_key: Optional[str],
+    result: dict,
+) -> None:
+    if cache_path is not None:
+        try:
+            cache_path.write_text(json.dumps(result))
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed to persist coverage depth summary cache %s",
+                cache_path,
+                exc_info=True,
+            )
+    if memo_key is not None:
+        _store_depth_summary_memo(memo, memo_key, result)
+
+
+def genome_wide_depth_scale(
+    resolved: str,
+    chroms: list[str],
+    resolved_index: Optional[str] = None,
+    resolved_reference: Optional[str] = None,
+    percentile: float = 98.0,
+    check_cancelled: Callable[[], None] | None = None,
+) -> Optional[dict]:
+    if check_cancelled is not None:
+        check_cancelled()
+    cache_path = _depth_scale_cache_path(
+        resolved, resolved_index, resolved_reference, percentile
+    )
+    memo_key = str(cache_path) if cache_path is not None else None
+    cached = _read_cached_depth_summary(cache_path, _DEPTH_SCALE_MEMO, memo_key)
+    if cached is not None:
+        return cached
+
+    hist = _accumulate_depth_histogram(
+        resolved,
+        chroms,
+        resolved_index=resolved_index,
+        resolved_reference=resolved_reference,
+        check_cancelled=check_cancelled,
+    )
+    if check_cancelled is not None:
+        check_cancelled()
     if hist is None or int(hist.sum()) == 0:
         return None
     total = int(hist.sum())
@@ -702,13 +756,9 @@ def genome_wide_depth_scale(
         "maxDepth": int(len(hist) - 1),
         "totalBins": total,
     }
-    if cache_path is not None:
-        try:
-            cache_path.write_text(json.dumps(result))
-        except Exception:
-            pass
-    if memo_key is not None:
-        _store_depth_summary_memo(_DEPTH_SCALE_MEMO, memo_key, result)
+    if check_cancelled is not None:
+        check_cancelled()
+    _write_cached_depth_summary(cache_path, _DEPTH_SCALE_MEMO, memo_key, result)
     return result
 
 
@@ -717,68 +767,27 @@ def genome_wide_depth_percentiles(
     chroms: list[str],
     resolved_index: Optional[str] = None,
     resolved_reference: Optional[str] = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> Optional[dict]:
-    """Genome-wide coverage-depth percentiles  histogram A/B).
-
-    A STABLE set of vertical-scale denominators so the histogram height stops
-    moving with scroll position and LOD. We accumulate a depth histogram across
-    every chromosome's cached base layer — identical accumulation to
-    ``genome_wide_depth_scale`` — and derive p50/p90/p95/p99 plus the true max
-    from ONE cumulative sum. Computed once and cached to JSON keyed like the
-    pyramid, so it is free after the first call. Only counts real in-chromosome
-    bins (base layers are zero-padded to BASE_BINS). Note: the base layer is
-    already 8bp-binned, so these are percentiles of 8bp-bin maxes — negligibly
-    higher than per-base and, crucially, the SAME everywhere, which is the point.
-    """
+    if check_cancelled is not None:
+        check_cancelled()
     cache_path = _depth_percentiles_cache_path(
         resolved, resolved_index, resolved_reference
     )
     memo_key = str(cache_path) if cache_path is not None else None
-    if memo_key is not None:
-        memoized = _read_depth_summary_memo(_DEPTH_PERCENTILES_MEMO, memo_key)
-        if memoized is not None:
-            return memoized
-    if cache_path is not None and cache_path.exists():
-        try:
-            data = json.loads(cache_path.read_text())
-            if memo_key is not None:
-                _store_depth_summary_memo(_DEPTH_PERCENTILES_MEMO, memo_key, data)
-            return data
-        except Exception:
-            pass
+    cached = _read_cached_depth_summary(cache_path, _DEPTH_PERCENTILES_MEMO, memo_key)
+    if cached is not None:
+        return cached
 
-    lengths = cached_reference_lengths(resolved) or {}
-    hist: Optional[np.ndarray] = None
-    for chrom in chroms:
-        path = _base_layer_cache_path(
-            resolved, chrom, resolved_index, resolved_reference
-        )
-        if path is None or not path.exists():
-            continue
-        try:
-            base = _load_cached_base_layer(path)
-        except Exception:
-            continue
-        chrom_len = lengths.get(chrom)
-        if chrom_len:
-            base_bin_bp = max(1, -(-chrom_len // BASE_BINS))
-            real_bins = min(len(base), -(-chrom_len // base_bin_bp))
-            base = base[:real_bins]
-        vals = np.rint(base).astype(np.int64)
-        vals = vals[vals >= 0]
-        if vals.size == 0:
-            continue
-        h = np.bincount(vals)
-        if hist is None:
-            hist = h
-        else:
-            n = max(len(hist), len(h))
-            if len(hist) < n:
-                hist = np.pad(hist, (0, n - len(hist)))
-            if len(h) < n:
-                h = np.pad(h, (0, n - len(h)))
-            hist = hist + h
-
+    hist = _accumulate_depth_histogram(
+        resolved,
+        chroms,
+        resolved_index=resolved_index,
+        resolved_reference=resolved_reference,
+        check_cancelled=check_cancelled,
+    )
+    if check_cancelled is not None:
+        check_cancelled()
     if hist is None or int(hist.sum()) == 0:
         return None
     total = int(hist.sum())
@@ -794,13 +803,9 @@ def genome_wide_depth_percentiles(
         "p99": _q(99.0),
         "max": int(len(hist) - 1),
     }
-    if cache_path is not None:
-        try:
-            cache_path.write_text(json.dumps(result))
-        except Exception:
-            pass
-    if memo_key is not None:
-        _store_depth_summary_memo(_DEPTH_PERCENTILES_MEMO, memo_key, result)
+    if check_cancelled is not None:
+        check_cancelled()
+    _write_cached_depth_summary(cache_path, _DEPTH_PERCENTILES_MEMO, memo_key, result)
     return result
 
 
@@ -871,6 +876,12 @@ def _load_cached_base_layer(path: Path) -> np.ndarray:
     return base
 
 
+def _can_fallback_from_rust_coverage_error(exc: DnaCoverageError) -> bool:
+    if exc.code == "UNSUPPORTED_PLATFORM":
+        return True
+    return isinstance(exc, DnaCoverageNotFoundError) and "DNA_COVERAGE_PATH" not in os.environ
+
+
 def _build_base_layer(
     resolved: str,
     resolved_index: Optional[str],
@@ -878,17 +889,6 @@ def _build_base_layer(
     chrom: str,
     chrom_len: int,
 ) -> tuple[np.ndarray, Optional[int]]:
-    """Stream the whole chromosome and return a length-BASE_BINS float32 array of
-    PEAK per-base depth per base-bin. Never allocates a full-span array.
-
-    Per base-bin peak is computed by, for each WINDOW_BP window, building a local
-    per-base depth (difference array over the window only), then max-pooling each
-    base-bin slice that falls in the window. Reads spanning the window edge are
-    clipped to the window — correct for PEAK because a read contributes the same
-    +1 depth on both sides of the cut, and the per-base-bin max is taken over the
-    union of windows the bin touches (a base-bin never straddles a window edge:
-    WINDOW_BP is chosen as a multiple of the base-bin size below).
-    """
     if (
         use_rust_coverage()
         and not _is_remote_bam(resolved)
@@ -911,6 +911,9 @@ def _build_base_layer(
             return np.load(tmp_name, allow_pickle=False).astype(
                 np.float32, copy=False
             ), summary.get("alignedBaseCount")
+        except DnaCoverageError as exc:
+            if not _can_fallback_from_rust_coverage_error(exc):
+                raise
         finally:
             try:
                 os.unlink(tmp_name)
@@ -960,6 +963,9 @@ def _build_base_layer(
     return base, aligned_base_count
 
 
+_DEFAULT_BUILD_BASE_LAYER = _build_base_layer
+
+
 def _build_base_layer_to_path(
     resolved: str,
     resolved_index: Optional[str],
@@ -975,27 +981,32 @@ def _build_base_layer_to_path(
     the Rust helper is disabled; it must not be the default for local BAMs.
     """
     if (
-        use_rust_coverage()
+        _build_base_layer is _DEFAULT_BUILD_BASE_LAYER
+        and use_rust_coverage()
         and not _is_remote_bam(resolved)
         and not (resolved_index is not None and _is_remote_bam(resolved_index))
     ):
-        summary = run_build_base_layer(
-            bam_path=Path(resolved),
-            chrom=chrom,
-            out_path=out_path,
-            base_bins=BASE_BINS,
-            window_bp=WINDOW_BP,
-            threads=_coverage_htslib_threads(),
-            index_path=Path(resolved_index) if resolved_index is not None else None,
-            reference_fasta=(
-                Path(resolved_reference) if resolved_reference is not None else None
-            ),
-        )
-        return (
-            summary["provenance"],
-            summary["maxDepth"],
-            summary.get("alignedBaseCount"),
-        )
+        try:
+            summary = run_build_base_layer(
+                bam_path=Path(resolved),
+                chrom=chrom,
+                out_path=out_path,
+                base_bins=BASE_BINS,
+                window_bp=WINDOW_BP,
+                threads=_coverage_htslib_threads(),
+                index_path=Path(resolved_index) if resolved_index is not None else None,
+                reference_fasta=(
+                    Path(resolved_reference) if resolved_reference is not None else None
+                ),
+            )
+            return (
+                summary["provenance"],
+                summary["maxDepth"],
+                summary.get("alignedBaseCount"),
+            )
+        except DnaCoverageError as exc:
+            if not _can_fallback_from_rust_coverage_error(exc):
+                raise
 
     base, aligned_base_count = _build_base_layer(
         resolved,
@@ -1023,6 +1034,7 @@ def _local_coverage_tile(
     bin_size_bp: Optional[int] = None,
     index_path: Optional[str],
     reference_fasta: Optional[str],
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CoverageTile:
     """Bounded local PEAK coverage for an interactive tile span.
 
@@ -1031,6 +1043,8 @@ def _local_coverage_tile(
     requested output bins, so it never allocates either a full chromosome layer or
     a full tile-span per-base array.
     """
+    if check_cancelled is not None:
+        check_cancelled()
     resolved = _resolve_bam_path(bam_path)
     if not _is_remote_bam(resolved) and not Path(resolved).is_file():
         raise BamNotFoundError(f"BAM not found: {bam_path}")
@@ -1050,16 +1064,24 @@ def _local_coverage_tile(
         and not _is_remote_bam(resolved)
         and not (resolved_index is not None and _is_remote_bam(resolved_index))
     ):
-        return _coverage_tile_from_rust(
-            bam_path=resolved,
-            chrom=chrom,
-            start=start,
-            end=end,
-            bins=actual_bins,
-            bin_size_bp=bin_size_bp,
-            index_path=resolved_index,
-            reference_fasta=resolved_reference,
-        )
+        try:
+            result = _coverage_tile_from_rust(
+                bam_path=resolved,
+                chrom=chrom,
+                start=start,
+                end=end,
+                bins=actual_bins,
+                bin_size_bp=bin_size_bp,
+                index_path=resolved_index,
+                reference_fasta=resolved_reference,
+            )
+
+            if check_cancelled is not None:
+                check_cancelled()
+            return result
+        except DnaCoverageError as exc:
+            if not _can_fallback_from_rust_coverage_error(exc):
+                raise
 
     bin_size = actual_bin
     out = np.zeros(actual_bins, dtype=np.float32)
@@ -1069,10 +1091,14 @@ def _local_coverage_tile(
             raise BamNotFoundError(f"chrom {chrom} not in {bam_path}")
         win_start = start
         while win_start < end:
+            if check_cancelled is not None:
+                check_cancelled()
             win_end = min(win_start + WINDOW_BP, end)
             wlen = win_end - win_start
             delta = np.zeros(wlen + 1, dtype=np.int32)
-            for r in bam.fetch(chrom, win_start, win_end):
+            for index, r in enumerate(bam.fetch(chrom, win_start, win_end)):
+                if index % 1024 == 0 and check_cancelled is not None:
+                    check_cancelled()
                 if (
                     r.is_unmapped
                     or r.is_secondary
@@ -1098,6 +1124,8 @@ def _local_coverage_tile(
             win_start = win_end
             del delta, per_base
 
+    if check_cancelled is not None:
+        check_cancelled()
     bin_values = [float(v) for v in out]
     return {
         "chrom": chrom,
@@ -1142,7 +1170,10 @@ def _coverage_tile_from_base_layer(
     bin_size_bp: Optional[int] = None,
     base: np.ndarray,
     chrom_len: int,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CoverageTile:
+    if check_cancelled is not None:
+        check_cancelled()
     base_len = int(len(base))
     if base_len <= 0:
         raise CoveragePyramidMissingError(
@@ -1164,6 +1195,8 @@ def _coverage_tile_from_base_layer(
 
     out = np.zeros(actual_bins, dtype=np.float32)
     for i in range(actual_bins):
+        if i % 64 == 0 and check_cancelled is not None:
+            check_cancelled()
         lo_bp = start + i * bin_size
         hi_bp = min(lo_bp + bin_size, end)
         if hi_bp <= lo_bp:
@@ -1175,6 +1208,8 @@ def _coverage_tile_from_base_layer(
 
         out[i] = float(base[b_lo : b_hi + 1].mean())
 
+    if check_cancelled is not None:
+        check_cancelled()
     bin_values = [float(v) for v in out]
     return {
         "chrom": chrom,
@@ -1198,7 +1233,10 @@ def _coverage_tile_from_cached_base_layer(
     end: int,
     bins: int,
     bin_size_bp: Optional[int] = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CoverageTile:
+    if check_cancelled is not None:
+        check_cancelled()
     cache_path = _base_layer_cache_path(
         resolved, chrom, resolved_index, resolved_reference
     )
@@ -1222,6 +1260,7 @@ def _coverage_tile_from_cached_base_layer(
         bin_size_bp=bin_size_bp,
         base=base,
         chrom_len=chrom_len,
+        **({"check_cancelled": check_cancelled} if check_cancelled is not None else {}),
     )
 
 
@@ -1275,22 +1314,29 @@ def _load_or_build_base_layer(
                     return _load_cached_base_layer(cache_path), chrom_len
                 except (OSError, ValueError):
                     pass
-            base, aligned_base_count = _build_base_layer(
-                resolved, resolved_index, resolved_reference, chrom, chrom_len
-            )
             try:
-                _atomic_write_npy(cache_path, base)
+                provenance, max_depth, aligned_base_count = _build_base_layer_to_path(
+                    resolved,
+                    resolved_index,
+                    resolved_reference,
+                    chrom,
+                    chrom_len,
+                    cache_path,
+                )
                 _write_base_layer_manifest(
                     cache_path,
                     chrom=chrom,
                     chrom_len=chrom_len,
-                    max_depth=float(np.max(base)),
-                    provenance={"method": "python-window-base-layer", "exact": True},
+                    max_depth=max_depth,
+                    provenance=provenance,
                     aligned_base_count=aligned_base_count,
                 )
+                return _load_cached_base_layer(cache_path), chrom_len
             except OSError:
-                pass
-            return base, chrom_len
+                base, _aligned_base_count = _build_base_layer(
+                    resolved, resolved_index, resolved_reference, chrom, chrom_len
+                )
+                return base, chrom_len
 
     base, _aligned_base_count = _build_base_layer(
         resolved, resolved_index, resolved_reference, chrom, chrom_len
@@ -1596,6 +1642,7 @@ def coverage_tile(
     reference_fasta: Optional[str] = None,
     no_cache: bool = False,
     chrom_len: Optional[int] = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CoverageTile:
     """A coarse coverage tile of ``bins`` values over ``[start, end)``.
 
@@ -1604,6 +1651,8 @@ def coverage_tile(
     base layer's resolution); a coarse whole-chrom tile (bins=1024) is always a
     downsample of the base layer.
     """
+    if check_cancelled is not None:
+        check_cancelled()
     if end <= start:
         raise ValueError("end must be greater than start")
     if bins <= 0:
@@ -1633,6 +1682,7 @@ def coverage_tile(
                     resolved_reference=resolved_reference,
                     chrom=chrom,
                     chrom_len=chrom_len,
+                    **({"check_cancelled": check_cancelled} if check_cancelled is not None else {}),
                     start=start,
                     end=end,
                     bins=bins,
@@ -1655,6 +1705,7 @@ def coverage_tile(
             bins=bins,
             index_path=index_path,
             reference_fasta=reference_fasta,
+            **({"check_cancelled": check_cancelled} if check_cancelled is not None else {}),
         )
 
     base, chrom_len = _load_or_build_base_layer(
@@ -1671,6 +1722,7 @@ def coverage_tile(
         bins=bins,
         base=base,
         chrom_len=chrom_len,
+        **({"check_cancelled": check_cancelled} if check_cancelled is not None else {}),
     )
 
 
@@ -1682,6 +1734,7 @@ def coverage_assembly_tile(
     bin_size_bp: Optional[int] = None,
     index_path: Optional[str] = None,
     reference_fasta: Optional[str] = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CoverageAssemblyTile:
     """One coverage tile over a global assembly tile.
 
@@ -1690,6 +1743,8 @@ def coverage_assembly_tile(
     response avoids the 24-request first-paint queue while preserving the same
     exact persisted-pyramid data contract as ``coverage_tile``.
     """
+    if check_cancelled is not None:
+        check_cancelled()
     if bins <= 0:
         raise ValueError("bins must be positive")
     if bin_size_bp is not None and bin_size_bp <= 0:
@@ -1717,6 +1772,8 @@ def coverage_assembly_tile(
     out_segments: list[CoverageAssemblySegmentTile] = []
     max_depth = 0.0
     for segment in segments:
+        if check_cancelled is not None:
+            check_cancelled()
         chrom = segment["chrom"]
         if chrom not in chrom_lengths:
             raise BamNotFoundError(f"chrom {chrom} not in {bam_path}")
@@ -1752,6 +1809,7 @@ def coverage_assembly_tile(
                     end=end,
                     bins=segment_bins,
                     bin_size_bp=bin_size_bp,
+                    **({"check_cancelled": check_cancelled} if check_cancelled is not None else {}),
                 )
             except CoveragePyramidMissingError:
                 if end - start > LOCAL_TILE_COVERAGE_MAX_BP:
@@ -1763,6 +1821,7 @@ def coverage_assembly_tile(
                     end,
                     bins=segment_bins,
                     bin_size_bp=bin_size_bp,
+                    **({"check_cancelled": check_cancelled} if check_cancelled is not None else {}),
                     index_path=index_path,
                     reference_fasta=reference_fasta,
                 )
@@ -1776,6 +1835,8 @@ def coverage_assembly_tile(
             }
         )
 
+    if check_cancelled is not None:
+        check_cancelled()
     return {
         "segments": out_segments,
         "maxDepth": max_depth,

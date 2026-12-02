@@ -1,3 +1,9 @@
+import {
+  captureSavedFileSource,
+  prepareSavedFileSource,
+  recordSavedFilePublicationWitness,
+  commitSavedFileSource,
+} from './saved-file-sources';
 import { assertCommittedDatabaseReadAllowed } from './workspace-sync-database-fence';
 import type Database from 'better-sqlite3';
 import { constants } from 'node:fs';
@@ -11,7 +17,7 @@ import {
   serializeEntityArtifact,
   type EntityArtifact,
   type EntityArtifactV2,
-} from '../shared/entity-artifact';
+} from '@waypoint/scientific-artifacts/shared/entity-artifact';
 import {
   canonicalEntityArtifactValue,
   canonicalEntityArtifactProjection,
@@ -21,7 +27,7 @@ import {
   normalizePathForBoundary,
   pathRelativeToBoundary,
   isSafeWorkspaceRelativePath,
-} from '../shared/path-boundary';
+} from '@waypoint/scientific-artifacts/shared/path-boundary';
 import { MAX_WORKSPACE_BINARY_WRITE_BYTES } from '../shared/workspace-file-atomic';
 import type {
   LegacyRegistryArtifactUpgradeInput,
@@ -186,23 +192,36 @@ export async function upgradeLegacyRegistryArtifactInMain(request: {
       relationshipFingerprint(preview.outgoingLinks.map(({ link }) => link))
   )
     return { published: false };
+  const source = {
+    workspaceId: preview.entity.workspaceId,
+    entityId: document.id,
+    path: input.path,
+  };
+  const content = serializeEntityArtifact(document);
+  await captureSavedFileSource(db, { ...source, expectedSha256: input.expectedContentHash });
+  const candidate = await prepareSavedFileSource(db, {
+    ...source,
+    members: [{ relativePath: '', bytes: Buffer.from(content) }],
+  });
   await writeWorkspaceTextFileAtomicInMain(
     {
       workspaceRoot: input.workspaceRoot,
       path: input.path,
-      content: serializeEntityArtifact(document),
+      content,
       mode: 'replace',
       expectedContentHash: input.expectedContentHash,
       artifactNoun: 'Registry record',
     },
     {
       durable: true,
-      beforePublish: () =>
+      beforePublish: (stagedPath) =>
         runDatabase(() => {
           if (!isDeepStrictEqual(checkedAuthority(db, input), authority))
             throw new Error('Registry format upgrade authority changed before publication.');
+          recordSavedFilePublicationWitness(db, candidate, stagedPath);
         }),
     }
   );
+  runDatabase(() => commitSavedFileSource(db, candidate));
   return { published: true };
 }

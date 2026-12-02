@@ -2,7 +2,7 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { iconForEntityKind } from '../../../components/icons';
-import { registrationStatusLabel } from '../../../shared/lims';
+import { registrationStatusLabel } from '@waypoint/scientific-artifacts/shared/lims';
 import {
   StatusPill,
   iconForLimsKind,
@@ -27,23 +27,36 @@ describe('iconForLimsKind', () => {
     }
   });
 
-  it('has no icon for DNA and RNA sequence kinds yet ', () => {
-    expect(iconForLimsKind('dna_sequence')).toBeNull();
-    expect(iconForLimsKind('rna_sequence')).toBeNull();
+  it('uses distinct DNA and RNA families for sequence kinds', () => {
+    const { container } = render(
+      <>
+        {['dna_sequence', 'rna_sequence'].map((kind) => (
+          <span key={kind}>{iconForLimsKind(kind)}</span>
+        ))}
+      </>
+    );
+    expect(
+      [...container.querySelectorAll('svg')].map((icon) =>
+        icon.getAttribute('data-entity-color-family')
+      )
+    ).toEqual(['dna', 'rna']);
   });
 
-  it('renders no icon for an unknown/user-defined kind', () => {
-    expect(iconForLimsKind('organism')).toBeNull();
+  it('uses the neutral family for organisms and preserves the unknown-kind fallback', () => {
+    const { container } = render(<>{iconForLimsKind('organism')}</>);
+    expect(container.querySelector('svg')?.getAttribute('data-entity-color-family')).toBe(
+      'neutral'
+    );
     expect(iconForLimsKind('some-custom-kind')).toBeNull();
   });
 });
 
 describe('singularKindLabel', () => {
-  it('labels every LIMS entity kind, mapping genome to "assembly"', () => {
+  it('uses the domain nouns for built-in entity kinds', () => {
     expect(singularKindLabel('oligo')).toBe('DNA oligo');
     expect(singularKindLabel('rna_oligo')).toBe('RNA oligo');
     expect(singularKindLabel('plasmid')).toBe('plasmid');
-    expect(singularKindLabel('genome')).toBe('assembly');
+    expect(singularKindLabel('genome')).toBe('genome');
     expect(singularKindLabel('chromosome')).toBe('chromosome');
     expect(singularKindLabel('strain')).toBe('strain');
     expect(singularKindLabel('organism')).toBe('organism');
@@ -51,7 +64,7 @@ describe('singularKindLabel', () => {
     expect(singularKindLabel('dna_sequence')).toBe('DNA sequence');
     expect(singularKindLabel('rna_sequence')).toBe('RNA sequence');
     expect(singularKindLabel('track-view')).toBe('track view');
-    expect(registryTypeLabel('track-view')).toBe('track view');
+    expect(registryTypeLabel('track-view')).toBe('Track view');
   });
 
   it('labels the  Phase 4 promoted kinds', () => {

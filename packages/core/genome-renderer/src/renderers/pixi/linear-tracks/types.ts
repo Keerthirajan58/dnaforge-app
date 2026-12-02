@@ -2,7 +2,12 @@ import type { Container, Renderer } from 'pixi.js';
 
 import type { Assembly } from '../../../assembly';
 import type { Chromosome } from '../../../chromosome';
-import type { TrackLayoutEntry, TrackPresentationMetadata, TrackType } from '../../../tracks/types';
+import type {
+  Track,
+  TrackLayoutEntry,
+  TrackPresentationMetadata,
+  TrackType,
+} from '../../../tracks/types';
 import type { PathMapper } from '../shared/path-types';
 import type { WebGLRenderTheme } from '../shared/theme';
 import type { Genome, RenderState } from '../../../types';
@@ -24,6 +29,7 @@ export interface TrackPaintArgs<TData = unknown> {
   viewportBpRange: BpRange;
   viewportWidthPx: number;
   viewportHeightPx: number;
+  contentClipTopPx?: number;
   layoutEntry: TrackLayoutEntry;
   containerTopPx: number;
   data: TData | null;
@@ -85,6 +91,19 @@ export interface TrackCoverageDepthSnapshot {
   coverageDepthMax: number | null;
 }
 
+export interface TrackReadPresentationSnapshot {
+  kind: 'reads' | 'empty' | 'pending';
+  sourceGenerationKey: string;
+  presentationOwnerKey: string;
+  viewStartBp: number;
+  viewEndBp: number;
+  sourceCoversViewport: boolean;
+  meshCoverageFraction: number;
+  truncated: boolean;
+  visible: boolean;
+  recordCount: number;
+}
+
 export interface PixiLinearTrackRenderer<TData = unknown> {
   readonly type: TrackType;
   prepareGpuPrograms?(renderer: Renderer): void;
@@ -98,5 +117,12 @@ export interface PixiLinearTrackRenderer<TData = unknown> {
   getDiagnostics?(container: Container): object | null;
   getColdGestureDiagnostics?(container: Container): object | null;
   getCoverageDepthSnapshot?(container: Container): TrackCoverageDepthSnapshot | null;
+  getReadPresentationSnapshot?(container: Container): TrackReadPresentationSnapshot | null;
   unmount(container: Container): void;
+}
+
+export interface SupplementalLinearTrack {
+  readonly track: Track;
+  readonly renderer: PixiLinearTrackRenderer;
+  readonly data: unknown;
 }

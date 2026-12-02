@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import rendererToolManifest from '../../../../../packages/core/agent-tools/renderer-tool-manifest.json';
-import { LIMS_REGISTRY_SORTS } from '../../shared/lims';
+import { LIMS_REGISTRY_SORTS } from '@waypoint/scientific-artifacts/shared/lims';
 import { molShowInteractionContextSchema } from './structure-tools/contracts';
 import {
   ALLOWED_RENDERER_TOOLS,
@@ -115,6 +115,7 @@ describe('structure source authorization', () => {
   });
 });
 const validRendererArgs: Record<string, unknown> = {
+  entity_discovery: { operation: 'search', query: 'experiment notes', limit: 12 },
   inspect_fasta_kind: { path: 'Project/proteins/legacy.faa' },
   classify_fasta: {
     path: 'Project/proteins/legacy.faa',
@@ -144,6 +145,7 @@ const validRendererArgs: Record<string, unknown> = {
   project_history: { project: 'Project', operation: { kind: 'inspect' } },
   search_workspace: { query: 'Sequence' },
   registry_records: { operation: { kind: 'schemas' } },
+  work_tasks: { project: 'Project', operation: { kind: 'query' } },
   alignment_session: { documentId: 'sequence-test', operation: { kind: 'inspect' } },
   notebook_document: { operation: { kind: 'list' } },
   app_views: { operation: { kind: 'inspect' } },
@@ -603,6 +605,7 @@ const validRendererArgs: Record<string, unknown> = {
   set_sequence_genetic_code: { documentId: 'sequence-document-1', geneticCode: 3 },
   inspect_indexed_current_view: {},
   track_views: { operation: 'references' },
+  sequence_data_layers: { operation: 'list', project: 'Project' },
   configure_indexed_track: {
     trackId: 'signal-1',
     settings: { color: '#e11d48', heightPx: 120 },
@@ -863,6 +866,28 @@ describe('renderer tool allowlist gate', () => {
     }
   });
 
+  it('preserves discovery operation requirements and rejects fields from another operation', () => {
+    const schema = getAllowedRendererTool('entity_discovery')!.inputSchema;
+    const scope = { projectRoot: '/project', includeArchived: false };
+    for (const input of [
+      { operation: 'search', query: '', scope, filter: { namedTypeKey: 'type:design' }, limit: 25 },
+      { operation: 'resolve', scope, ids: ['one', 'two'] },
+      { operation: 'types', scope },
+    ]) {
+      expect(schema.parse(input)).toEqual(input);
+    }
+    for (const input of [
+      { operation: 'search' },
+      { operation: 'search', query: '', ids: [] },
+      { operation: 'resolve' },
+      { operation: 'resolve', ids: [], limit: 10 },
+      { operation: 'types', query: '' },
+      { operation: 'types', scope: { unknown: true } },
+    ]) {
+      expect(schema.safeParse(input).success).toBe(false);
+    }
+  });
+
   it('rejects manifest-invalid unknown keys inside nested renderer tool objects', () => {
     expect(
       getAllowedRendererTool('mol_open_tab')?.inputSchema.safeParse({
@@ -994,6 +1019,7 @@ describe('native workflow operation authorization', () => {
     ['workspace_projects', 'list', 'rename', 'write-workspace'],
     ['workspace_files', 'list-trash', 'trash', 'write-workspace'],
     ['registry_records', 'inspect', 'update', 'write-workspace'],
+    ['work_tasks', 'inspect', 'edit', 'write-workspace'],
     ['alignment_session', 'inspect', 'rename-session', 'write-workspace'],
     ['notebook_document', 'inspect', 'save', 'write-workspace'],
     ['sequence_document', 'inspect', 'save', 'write-workspace'],

@@ -1,3 +1,4 @@
+import { workTaskReferenceHref, containsWorkTaskPlacement } from '../shared/work-task-reference';
 // @vitest-environment node
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +12,7 @@ import {
   type NativeNotebookRecord,
   type NativeNotebookSource,
 } from './notebook-document-owner';
-import { publishNotebookPackageV2InMain } from './notebook-package-authority';
+import { publishNotebookPackageV2InMain } from './__tests__/publish-notebook-fixture';
 import { readCanonicalNotebookPackage } from '../db/notebook-package-migration';
 import { notebookPackagePaths } from '../db/notebook-package';
 import { contentFingerprint } from '../shared/content-fingerprint';
@@ -24,7 +25,7 @@ const notebookPort = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock('../platform', () => ({
   platform: () => ({ notebook: { execute: notebookPort.execute } }),
 }));
-vi.mock('../features/workspace/public/file-document-client', () => ({
+vi.mock('../features/workspace/file-document-client', () => ({
   registerNativeDocumentClientFlush() {},
   waitForNativeFileDocumentReadiness: async () => {},
 }));
@@ -34,7 +35,7 @@ vi.mock('../features/page/store', () => ({
 vi.mock('../stores/toast-store', () => ({
   useToastStore: { getState: () => ({ addRichToast() {} }) },
 }));
-vi.mock('../shared/unsaved-draft-recovery', () => ({
+vi.mock('../lib/unsaved-draft-recovery', () => ({
   readAllUnsavedDrafts: async () => [],
   deleteUnsavedDraft: async () => {},
 }));
@@ -197,6 +198,287 @@ async function fixture(pausePublish?: () => Promise<void>) {
   };
 }
 describe('native notebook working copy', () => {
+  it('replays a completed Save receipt after a later notebook edit', async () => {
+    const f = await fixture();
+    const opened = await f.owner.execute({
+      documentId: 'book',
+      operation: { kind: 'inspect-copy' },
+    });
+    const edited = await f.owner.execute({
+      documentId: 'book',
+      expectedRevision: opened.revision,
+      operation: { kind: 'set-title', title: 'Captured title' },
+    });
+    const capture = await f.owner.execute({
+      documentId: 'book',
+      expectedRevision: edited.revision,
+      operation: { kind: 'capture-save' },
+    });
+    const captureId = capture.saveCaptureId;
+    if (!captureId) throw new Error('Expected a Save capture identity');
+    const awaitSave = () =>
+      f.owner.execute({
+        documentId: 'book',
+        operation: { kind: 'await-save', saveCaptureId: captureId },
+      });
+    const saved = await awaitSave();
+    const newer = await f.owner.execute({
+      documentId: 'book',
+      expectedRevision: saved.revision,
+      operation: { kind: 'set-title', title: 'Later title' },
+    });
+    try {
+      expect(newer.revision).not.toBe(saved.revision);
+      expect(await awaitSave()).toMatchObject({
+        revision: saved.revision,
+        persistedRevision: saved.persistedRevision,
+        canonicalFingerprint: saved.canonicalFingerprint,
+        copy: saved.copy,
+        title: saved.title,
+      });
+      expect((await f.load()).title).toBe('Captured title');
+      expect(
+        await f.owner.execute({
+          documentId: 'book',
+          operation: { kind: 'inspect-copy' },
+        })
+      ).toMatchObject({ revision: newer.revision, title: 'Later title', dirty: true });
+    } finally {
+      await f.owner.close();
+    }
+  });
+
+  it('isolates a completed Save receipt from caller mutations', async () => {
+    const f = await fixture();
+    const opened = await f.owner.execute({
+      documentId: 'book',
+      operation: { kind: 'inspect-copy' },
+    });
+    const capture = await f.owner.execute({
+      documentId: 'book',
+      expectedRevision: opened.revision,
+      operation: { kind: 'capture-save' },
+    });
+    const captureId = capture.saveCaptureId;
+    if (!captureId) throw new Error('Expected a Save capture identity');
+    const awaitSave = () =>
+      f.owner.execute({
+        documentId: 'book',
+        operation: { kind: 'await-save', saveCaptureId: captureId },
+      });
+    const first = await awaitSave();
+    const expected = structuredClone(first);
+    const blocks = first.copy.content.content;
+    if (!blocks) throw new Error('Expected notebook blocks');
+    blocks.splice(0, 1, {
+      type: 'paragraph',
+      content: [{ type: 'text', text: 'Caller mutation' }],
+    });
+    try {
+      expect(await awaitSave()).toEqual(expected);
+      expect((await f.load()).content).toEqual(expected.copy.content);
+      expect(
+        (
+          await f.owner.execute({
+            documentId: 'book',
+            operation: { kind: 'inspect-copy' },
+          })
+        ).copy
+      ).toEqual(expected.copy);
+    } finally {
+      await f.owner.close();
+    }
+  });
+
+  it('replays a failed completed Save receipt after later edits', async () => {
+    const f = await fixture();
+    const failure = new Error('Captured publication failed');
+    vi.spyOn(f.options, 'publish').mockRejectedValueOnce(failure);
+    const opened = await f.owner.execute({
+      documentId: 'book',
+      operation: { kind: 'inspect-copy' },
+    });
+    const edited = await f.owner.execute({
+      documentId: 'book',
+      expectedRevision: opened.revision,
+      operation: { kind: 'set-title', title: 'Unsaved title' },
+    });
+    const capture = await f.owner.execute({
+      documentId: 'book',
+      expectedRevision: edited.revision,
+      operation: { kind: 'capture-save' },
+    });
+    const captureId = capture.saveCaptureId;
+    if (!captureId) throw new Error('Expected a Save capture identity');
+    const awaitSave = () =>
+      f.owner.execute({
+        documentId: 'book',
+        operation: { kind: 'await-save', saveCaptureId: captureId },
+      });
+    try {
+      const firstFailure: unknown = await awaitSave().then(
+        () => undefined,
+        (error) => error
+      );
+      if (!(firstFailure instanceof NativeDocumentCommandError)) {
+        throw new Error('Expected the native Save failure', { cause: firstFailure });
+      }
+      expect(firstFailure.code).toBe('NOTEBOOK_SAVE_FAILED');
+      expect(firstFailure.cause).toBe(failure);
+      const current = await f.owner.execute({
+        documentId: 'book',
+        operation: { kind: 'inspect-copy' },
+      });
+      await f.owner.execute({
+        documentId: 'book',
+        expectedRevision: current.revision,
+        operation: { kind: 'set-title', title: 'Later unsaved title' },
+      });
+      await expect(awaitSave()).rejects.toBe(firstFailure);
+      expect((await f.load()).title).toBe('Book');
+    } finally {
+      await f.owner.close();
+    }
+  });
+
+  it('bounds completed Save receipts and evicts the oldest settled capture', async () => {
+    const f = await fixture();
+    const opened = await f.owner.execute({
+      documentId: 'book',
+      operation: { kind: 'inspect-copy' },
+    });
+    const ids: string[] = [];
+    try {
+      for (let index = 0; index < 257; index++) {
+        const capture = await f.owner.execute({
+          documentId: 'book',
+          expectedRevision: opened.revision,
+          operation: { kind: 'capture-save' },
+        });
+        if (!capture.saveCaptureId) throw new Error('Expected a Save capture identity');
+        ids.push(capture.saveCaptureId);
+        await f.owner.execute({
+          documentId: 'book',
+          operation: { kind: 'await-save', saveCaptureId: capture.saveCaptureId },
+        });
+      }
+      const oldest = ids[0],
+        next = ids[1],
+        latest = ids[256];
+      if (!oldest || !next || !latest) throw new Error('Expected bounded Save capture identities');
+      await expect(
+        f.owner.execute({
+          documentId: 'book',
+          operation: { kind: 'await-save', saveCaptureId: oldest },
+        })
+      ).rejects.toMatchObject({ code: 'NOTEBOOK_SAVE_CAPTURE_UNAVAILABLE' });
+      for (const id of [next, latest]) {
+        expect(
+          await f.owner.execute({
+            documentId: 'book',
+            operation: { kind: 'await-save', saveCaptureId: id },
+          })
+        ).toMatchObject({ revision: opened.revision, dirty: false });
+      }
+      expect(f.publishes).toBe(0);
+    } finally {
+      await f.owner.close();
+    }
+  });
+  it('keeps the last recoverable revision when a title edit cannot be recorded', async () => {
+    const f = await fixture();
+    const inspect = () =>
+      f.owner.execute({ documentId: 'book', operation: { kind: 'inspect-copy' } });
+    const initial = await inspect();
+    vi.spyOn(f.options, 'storeRecord').mockRejectedValueOnce(new Error('recovery unavailable'));
+    const edit = {
+      documentId: 'book',
+      expectedRevision: initial.revision,
+      operation: { kind: 'set-title', title: 'New title' },
+    } as const;
+    await expect(f.owner.execute(edit)).rejects.toThrow('recovery unavailable');
+    expect(await inspect()).toMatchObject({
+      revision: initial.revision,
+      copy: initial.copy,
+      dirty: false,
+    });
+    expect((await f.owner.execute(edit)).dirty).toBe(true);
+  });
+
+  it('retains placement receipts through published Markdown, undo and native owner restart', async () => {
+    const f = await fixture();
+    const owner = new NativeNotebookWorkingCopyOwner({
+      ...f.options,
+      prepareReferenceInsertion: async (_scope, op) => ({
+        block: {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'mention',
+              attrs: {
+                entityType: 'reference',
+                referenceUri: workTaskReferenceHref(op.workTask!),
+                label: 'Check certificate',
+              },
+            },
+          ],
+        },
+        verify: async () => {},
+      }),
+    });
+    const initial = await owner.execute({
+      documentId: 'book',
+      operation: { kind: 'inspect-copy' },
+    });
+    const insert = {
+      documentId: 'book',
+      requestId: 'one',
+      expectedRevision: initial.revision,
+      operation: {
+        kind: 'insert-reference' as const,
+        index: 1,
+        workTask: {
+          projectId: 'science',
+          taskId: 'certificate',
+          placementId: 'fb79a995-2683-4647-ae35-f25cc3ef54d9',
+        },
+      },
+    };
+    const placed = await owner.execute(insert);
+    expect(placed.result).toMatchObject({ changed: true, disposition: 'draft' });
+    const saved = await owner.execute({
+      documentId: 'book',
+      expectedRevision: placed.revision,
+      operation: { kind: 'save' },
+    });
+    const href = workTaskReferenceHref(insert.operation.workTask);
+    expect(containsWorkTaskPlacement((await f.load()).content, href)).toBe(true);
+    expect((await owner.execute(insert)).result).toMatchObject({
+      changed: false,
+      disposition: 'published',
+    });
+    const undone = await owner.execute({
+      documentId: 'book',
+      expectedRevision: saved.revision,
+      operation: { kind: 'undo' },
+    });
+    expect(containsWorkTaskPlacement(undone.copy.content, href)).toBe(false);
+    await owner.execute({
+      documentId: 'book',
+      expectedRevision: undone.revision,
+      operation: { kind: 'save' },
+    });
+    const restarted = new NativeNotebookWorkingCopyOwner({
+      ...f.options,
+      prepareReferenceInsertion: async () => ({
+        block: { type: 'paragraph' },
+        verify: async () => {},
+      }),
+    });
+    const replay = await restarted.execute(insert);
+    expect(replay.result).toMatchObject({ changed: false, disposition: 'removed' });
+    expect(containsWorkTaskPlacement((await f.load()).content, href)).toBe(false);
+  });
   it('acknowledges an owned legacy cutover and reads the newer dirty copy across it', async () => {
     const f = await fixture();
     const releaseCutover = Promise.withResolvers<void>();
@@ -637,5 +919,61 @@ describe('native notebook working copy', () => {
         })
       ).rejects.toMatchObject({ code: 'NOTEBOOK_LIFECYCLE_BUSY', stateChanged: false });
     });
+  });
+});
+
+describe('notebook write failure causes', () => {
+  it('retains the original publication error cause and the dirty recovery', async () => {
+    const f = await fixture();
+    const initial = await f.owner.execute({
+      documentId: 'book',
+      operation: { kind: 'inspect-copy' },
+    });
+    const markdown = notebookPackagePaths(f.path).markdownPath;
+    const before = await readFile(markdown, 'utf8');
+    const changed = await f.owner.execute({
+      documentId: 'book',
+      expectedRevision: initial.revision,
+      operation: {
+        kind: 'splice-blocks',
+        index: 0,
+        deleteCount: 1,
+        blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'Retained local draft' }] }],
+      },
+    });
+    const originalError = Object.assign(new Error('EPERM: notebook file is in use'), {
+      code: 'EPERM',
+      syscall: 'rename',
+      path: markdown,
+    });
+    f.options.publish = async () => {
+      throw originalError;
+    };
+
+    const failure: unknown = await f.owner
+      .execute({
+        documentId: 'book',
+        expectedRevision: changed.revision,
+        operation: { kind: 'save' },
+      })
+      .then(
+        () => undefined,
+        (error) => error
+      );
+
+    expect(await readFile(markdown, 'utf8')).toBe(before);
+    const retained = await f.owner.execute({
+      documentId: 'book',
+      operation: { kind: 'inspect-copy' },
+    });
+    expect(retained).toMatchObject({ dirty: true, saving: false });
+    expect(retained.copy.content).toEqual(changed.copy.content);
+    expect(JSON.parse(await readFile(f.recordPath, 'utf8'))).toMatchObject({
+      dirty: true,
+      content: changed.copy.content,
+    });
+    expect(failure).toBeInstanceOf(NativeDocumentCommandError);
+    expect(failure).toHaveProperty('code', 'NOTEBOOK_SAVE_FAILED');
+    expect((failure as Error).cause).toBe(originalError);
   });
 });

@@ -15,7 +15,7 @@ import {
   soleWritableProjectRoot,
   writableProjectRoots,
 } from '../../../shared/project-root-selection';
-import { findContainingPathBoundary } from '../../../shared/path-boundary';
+import { findContainingPathBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
 
 export type CreateDestinationRequest =
   | ExplorerEntityCreateRequest
@@ -32,6 +32,7 @@ const ENTITY_LABELS: Record<CreateDestinationRequest['entityType'], string> = {
   assemblies: 'assembly',
   notebook: 'notebook entry',
   assembly: 'assembly',
+  table: 'table',
   'dna-sequences': 'DNA sequence',
   'dna-oligos': 'DNA oligo',
   'rna-oligos': 'RNA oligo',

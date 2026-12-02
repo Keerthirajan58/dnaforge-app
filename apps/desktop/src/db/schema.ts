@@ -11,6 +11,22 @@ import {
 } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 
+export const retainedFileSourceRevisions = sqliteTable('retained_file_source_revisions', {
+  id: text('id').primaryKey().notNull(),
+  workspaceId: integer('workspace_id'),
+  entityId: text('entity_id').notNull(),
+  sourcePath: text('source_path').notNull(),
+  manifestSha256: text('manifest_sha256').notNull(),
+  manifestJson: text('manifest_json').notNull(),
+  status: text('status').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, (table) => [index('idx_retained_file_source_owner').on(table.workspaceId,table.entityId,table.status)]);
+
+export const retainedFilePublicationWitnesses=sqliteTable('retained_file_publication_witnesses',{
+  revisionId:text('revision_id').primaryKey().notNull().references(()=>retainedFileSourceRevisions.id),
+  device:text('device').notNull(),inode:text('inode').notNull(),birthNs:text('birth_ns').notNull(),
+});
+
 export const entityProjectionSources = sqliteTable(
   'entity_projection_sources',
   {
@@ -524,6 +540,57 @@ export const pages = sqliteTable('pages', {
     .$defaultFn(() => new Date()),
 });
 
+export const notebookReferenceProjections = sqliteTable(
+  'notebook_reference_projections',
+  {
+    documentId: text('document_id')
+      .primaryKey()
+      .references(() => pages.id, { onDelete: 'cascade' }),
+    sourceFingerprint: text('source_fingerprint').notNull(),
+    extractorVersion: integer('extractor_version').notNull(),
+    coverageStatus: text('coverage_status', { enum: ['complete', 'legacy'] }).notNull(),
+    missingOccurrenceCount: integer('missing_occurrence_count').notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_notebook_reference_generation').on(table.documentId, table.sourceFingerprint),
+  ]
+);
+
+export const notebookReferenceOccurrences = sqliteTable(
+  'notebook_reference_occurrences',
+  {
+    documentId: text('document_id')
+      .notNull()
+      .references(() => notebookReferenceProjections.documentId, { onDelete: 'cascade' }),
+    occurrenceId: text('occurrence_id').notNull(),
+    targetEntityId: text('target_entity_id'),
+    targetKind: text('target_kind', {
+      enum: ['entity', 'saved-reference', 'resource', 'unresolved'],
+    }).notNull(),
+    targetReference: text('target_reference'),
+    entityType: text('entity_type'),
+    representationId: text('representation_id'),
+    versionId: text('version_id'),
+    sourceFingerprint: text('source_fingerprint').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.documentId, table.occurrenceId] }),
+    foreignKey({
+      columns: [table.documentId, table.sourceFingerprint],
+      foreignColumns: [
+        notebookReferenceProjections.documentId,
+        notebookReferenceProjections.sourceFingerprint,
+      ],
+    }).onDelete('cascade'),
+    index('idx_notebook_reference_target')
+      .on(table.targetEntityId)
+      .where(sql`${table.targetEntityId} IS NOT NULL`),
+    index('idx_notebook_reference_uri')
+      .on(table.targetReference)
+      .where(sql`${table.targetReference} IS NOT NULL`),
+  ]
+);
+
 export const catalogEntities = sqliteTable('catalog_entities', {
   id: text('id').primaryKey(),
   type: text('type').notNull(),
@@ -991,6 +1058,21 @@ export const entityReferences = sqliteTable('entity_references', {
 export type EntityReferenceRow = typeof entityReferences.$inferSelect;
 export type NewEntityReferenceRow = typeof entityReferences.$inferInsert;
 
+export const savedEntityRowVersions = sqliteTable('saved_entity_row_versions', {
+  version: integer('version').primaryKey(),
+  revisionId: text('revision_id').notNull().unique(),
+  sourceTable: text('source_table').notNull(),
+  identity: text('identity').notNull(),
+  payload: text('payload').notNull(),
+  binaryPayload: blob('binary_payload', { mode: 'buffer' }),
+  recordedAt: integer('recorded_at').notNull(),
+});
+
+export const notebookSavedReferenceRetention = sqliteTable('notebook_saved_reference_retention', {
+  referenceId: text('reference_id').primaryKey(),
+  reason: text('reason', { enum: ['notebook', 'legacy-unknown'] }).notNull(),
+});
+
 export const entityReferenceRevisions = sqliteTable('entity_reference_revisions', {
   id: text('id').primaryKey(),
   referenceId: text('reference_id').notNull(),
@@ -1184,3 +1266,265 @@ export const molecularCatalogMappings = sqliteTable(
     }),
   ]
 );
+
+export const administrationActions = sqliteTable('administration_actions', {
+  id: text('id').primaryKey(),
+  payload: text('payload').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const administrationPreferences = sqliteTable('administration_preferences', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const scientificWorkCommands = sqliteTable(
+  'scientific_work_commands',
+  {
+    workspaceId: integer('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    operationId: text('operation_id').notNull(),
+    requestHash: text('request_hash').notNull(),
+    actor: text('actor').notNull(),
+    preparedRequest: text('prepared_request').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.operationId] })]
+);
+
+export const scientificWorkDispatch = sqliteTable('scientific_work_dispatch', {
+  workspaceId: integer('workspace_id')
+    .primaryKey()
+    .references(() => workspaces.id, { onDelete: 'cascade' }),
+  installationId: text('installation_id').notNull(),
+  state: text('state').notNull(),
+  epoch: integer('epoch').notNull(),
+  fenceJson: text('fence_json'),
+});
+
+export const scientificWorkConsent = sqliteTable(
+  'scientific_work_consent',
+  {
+    workspaceId: integer('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    principal: text('principal').notNull(),
+    inbox: integer('inbox').notNull(),
+    desktop: integer('desktop').notNull(),
+    revision: integer('revision').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.principal] })]
+);
+
+export const scientificWorkRules = sqliteTable(
+  'scientific_work_rules',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: integer('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    principal: text('principal').notNull(),
+    taskId: text('task_id').notNull(),
+    role: text('role').notNull(),
+    offsetMs: integer('offset_ms').notNull(),
+    dayTime: text('day_time'),
+    dayFold: text('day_fold').notNull(),
+    desktopEnabled: integer('desktop_enabled').notNull(),
+    generation: integer('generation').notNull(),
+    state: text('state').notNull(),
+    scannedAt: integer('scanned_at').notNull(),
+  },
+  (table) => [index('scientific_work_active_rules').on(table.workspaceId, table.state)]
+);
+
+export const scientificWorkEffects = sqliteTable(
+  'scientific_work_effects',
+  {
+    id: text('id').primaryKey(),
+    effectKey: text('effect_key').notNull().unique(),
+    workspaceId: integer('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    principal: text('principal').notNull(),
+    taskId: text('task_id').notNull(),
+    ruleId: text('rule_id').notNull(),
+    ruleGeneration: integer('rule_generation').notNull(),
+    slot: text('slot').notNull(),
+    dueAt: integer('due_at').notNull(),
+    taskRevision: text('task_revision').notNull(),
+    state: text('state').notNull(),
+    revision: integer('revision').notNull(),
+    wakeAt: integer('wake_at'),
+    createdAt: integer('created_at').notNull(),
+    channel: text('channel').notNull(),
+    admittedAt: integer('admitted_at'),
+  },
+  (table) => [
+    index('scientific_work_effect_recipient').on(table.workspaceId, table.principal),
+    index('scientific_work_effect_channel').on(table.channel, table.admittedAt),
+  ]
+);
+
+export const scientificWorkReminderReceipts = sqliteTable(
+  'scientific_work_reminder_receipts',
+  {
+    workspaceId: integer('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    principal: text('principal').notNull(),
+    requestId: text('request_id').notNull(),
+    commandJson: text('command_json').notNull(),
+    resultJson: text('result_json').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspaceId, table.principal, table.requestId] }),
+    index('scientific_work_reminder_request').on(table.requestId),
+  ]
+);
+
+export const hostedContributionLocalDeclines = sqliteTable(
+  'hosted_contribution_local_declines',
+  {
+    accountSubjectHash: text('account_subject_hash').notNull(),
+    contributionPolicyGeneration: text('contribution_policy_generation').notNull(),
+    termsVersionId: text('terms_version_id').notNull(),
+    termsContentSha256: text('terms_content_sha256').notNull(),
+    privacyVersionId: text('privacy_version_id').notNull(),
+    privacyContentSha256: text('privacy_content_sha256').notNull(),
+    receiptId: text('receipt_id').notNull().unique(),
+    recordedAt: integer('recorded_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.accountSubjectHash, table.contributionPolicyGeneration] }),
+  ]
+);
+
+export const agentStateCapsules = sqliteTable('agent_state_capsules', {
+  capsuleDigest: text('capsule_digest').notNull().primaryKey(),
+  runId: text('run_id').notNull(),
+  sequence: integer('sequence').notNull(),
+  predecessorDigest: text('predecessor_digest'),
+  state: text('state').notNull(),
+  payload: text('payload').notNull(),
+  createdAt: integer('created_at').notNull(),
+});
+
+export const conversations = sqliteTable('conversations', {
+  id: text('id').primaryKey(),
+  title: text('title').notNull(),
+  workspacePath: text('workspace_path'),
+  pinned: integer('pinned').notNull().default(0),
+  provider: text('provider'),
+  model: text('model'),
+  titleLocked: integer('title_locked').notNull().default(0),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const chatComposerDrafts = sqliteTable('chat_composer_drafts', {
+  conversationId: text('conversation_id')
+    .primaryKey()
+    .references(() => conversations.id, { onDelete: 'cascade' }),
+  draftJson: text('draft_json').notNull(),
+});
+
+export const chatMessageQueue = sqliteTable(
+  'chat_message_queue',
+  {
+    id: text('id').primaryKey(),
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    payload: text('payload').notNull(),
+  },
+  (table) => [index('chat_message_queue_conversation').on(table.conversationId)]
+);
+
+export const messages = sqliteTable('messages', {
+  id: text('id').primaryKey(),
+  conversationId: text('conversation_id')
+    .notNull()
+    .references(() => conversations.id, { onDelete: 'cascade' }),
+  turnId: text('turn_id'),
+  role: text('role').notNull(),
+  content: text('content').notNull(),
+  toolName: text('tool_name'),
+  toolCallId: text('tool_call_id'),
+  createdAt: integer('created_at').notNull(),
+});
+
+export const primers = sqliteTable('primers', {
+  id: text('id').primaryKey(),
+  catalogNumber: text('catalog_number').unique(),
+  name: text('name').notNull(),
+  sequence: text('sequence').notNull(),
+  length: integer('length').notNull(),
+  tm: real('tm'),
+  gcPercent: real('gc_percent'),
+  origin: text('origin'),
+  originDetails: text('origin_details'),
+  status: text('status').default('designed'),
+  vendor: text('vendor'),
+  orderDate: integer('order_date'),
+  application: text('application'),
+  scale: text('scale'),
+  purification: text('purification'),
+  modifications: text('modifications'),
+  stockLocation: text('stock_location'),
+  concentration: real('concentration'),
+  notes: text('notes'),
+  workspaceId: integer('workspace_id').references(() => workspaces.id),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const primerBindings = sqliteTable('primer_bindings', {
+  id: text('id').primaryKey(),
+  primerId: text('primer_id')
+    .notNull()
+    .references(() => primers.id, { onDelete: 'cascade' }),
+  sequenceId: integer('sequence_id')
+    .notNull()
+    .references(() => sequences.id, { onDelete: 'cascade' }),
+  bindingStart: integer('binding_start').notNull(),
+  bindingEnd: integer('binding_end').notNull(),
+  strand: integer('strand').notNull(),
+  source: text('source').notNull().default('manual'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const limsIdScheme = sqliteTable('lims_id_scheme', {
+  kind: text('kind').primaryKey(),
+  prefix: text('prefix').notNull(),
+  padWidth: integer('pad_width').notNull().default(6),
+  nextSeq: integer('next_seq').notNull().default(1),
+  enabled: integer('enabled').notNull().default(1),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const limsSafetyQuarantine = sqliteTable('lims_safety_quarantine', {
+  id: integer('id').primaryKey(),
+  status: text('status').notNull(),
+  reason: text('reason').notNull(),
+  evidenceKind: text('evidence_kind').notNull(),
+  evidenceWorkspaceId: integer('evidence_workspace_id').notNull(),
+  evidenceJson: text('evidence_json').notNull(),
+  detectedAt: integer('detected_at').notNull(),
+  resolvedAt: integer('resolved_at'),
+});
+
+export const limsSafetyLegacyScanCandidates = sqliteTable('lims_safety_legacy_scan_candidates', {
+  workspaceId: integer('workspace_id').primaryKey(),
+});
+
+export const limsSafetyLegacyScanState = sqliteTable('lims_safety_legacy_scan_state', {
+  id: integer('id').primaryKey(),
+  status: text('status').notNull(),
+  lastWorkspaceId: integer('last_workspace_id').notNull().default(0),
+  unresolvedReason: text('unresolved_reason'),
+  unresolvedEvidenceJson: text('unresolved_evidence_json'),
+  unresolvedDetectedAt: integer('unresolved_detected_at'),
+  completedAt: integer('completed_at'),
+});

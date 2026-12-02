@@ -1,3 +1,5 @@
+import { readWorkTask } from './work-task-store';
+import { workTaskReferenceHref } from '../shared/work-task-reference';
 import type Database from 'better-sqlite3';
 import type { NativeNotebookScope } from './notebook-document-owner';
 import type { NotebookDocumentOperation } from '../shared/notebook-document';
@@ -5,6 +7,7 @@ import type { ChatEntityReferenceIpcRow } from '../shared/chat-turn-ipc';
 import { canonicalJson } from '../shared/canonical-json';
 import { workspaceScopeKey } from '../shared/workspace-scoped-identity';
 import { notebookReferenceFromHref } from '../shared/notebook-reference-normalization';
+import { retainNotebookSavedReference } from './notebook-saved-reference-retention';
 import { savedReferenceHref } from '../shared/saved-reference-url';
 import {
   molecularDocumentCatalogId,
@@ -22,6 +25,28 @@ export async function prepareNotebookReferenceInsertion(
   scope: NativeNotebookScope,
   operation: Extract<NotebookDocumentOperation, { kind: 'insert-reference' }>
 ) {
+  if (operation.workTask) {
+    if (operation.referenceId || operation.documentReference || operation.tableReference)
+      throw new Error('Supply exactly one notebook reference.');
+    const target = operation.workTask;
+    const resolve = () => {
+      scope.assertCurrent();
+      const task = readWorkTask(db, { workspaceRoot: scope.workspaceRoot, taskId: target.taskId });
+      if (!task || task.project.id !== target.projectId)
+        throw new Error('This project task is unavailable.');
+      return task;
+    };
+    const task = resolve();
+    return {
+      block: {
+        type: 'paragraph',
+        content: [notebookReferenceFromHref(workTaskReferenceHref(target), task.document.name)!],
+      },
+      verify: async () => {
+        resolve();
+      },
+    };
+  }
   if (Boolean(operation.referenceId) === Boolean(operation.documentReference))
     throw new Error('Supply exactly one returned documentReference or referenceId.');
   scope.assertCurrent();
@@ -90,6 +115,7 @@ export async function prepareNotebookReferenceInsertion(
         if (!current || canonicalJson(current) !== canonicalJson(reference))
           throw new Error('The saved reference changed during insertion.');
         assertEntityReferenceTargetInDb(db, current);
+        retainNotebookSavedReference(db, current.id);
       }
     },
   };

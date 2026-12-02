@@ -21,7 +21,7 @@ import {
   serializeSequencePackageDocument,
 } from '../db/sequence-package';
 import { SEQUENCE_PACKAGE_METADATA_TRANSACTION_NAME } from '../db/sequence-package-contract';
-import { MANAGED_SEQUENCE_DOCUMENT_FIELD } from '../shared/managed-sequence-document';
+import { MANAGED_SEQUENCE_DOCUMENT_FIELD } from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 import { createNativeSequenceDocumentResolver } from './native-sequence-document-resolver';
 import * as boundedRead from './ipc/bounded-file-read';
 import { createNativeSequenceWorkingCopies } from './native-sequence-working-copies';
@@ -68,6 +68,25 @@ async function loose(path = join(root, 'ordinary.gb')) {
   catalog(path);
   return path;
 }
+
+it('resolves an active Sanger trace through the same native sequence document owner', async () => {
+  const path = await loose(join(root, 'read.ab1'));
+  db.prepare("UPDATE catalog_entities SET type='trace' WHERE id=?").run(target.targetDocumentId);
+  db.prepare("UPDATE catalog_entity_files SET file_kind='trace' WHERE entity_id=?").run(
+    target.targetDocumentId
+  );
+  await expect(resolve(target)).resolves.toMatchObject({
+    documentId: target.targetDocumentId,
+    sourcePath: path,
+    workspaceRoot: root,
+  });
+});
+
+it('refuses a trace identity attached to another file representation', async () => {
+  await loose();
+  db.prepare("UPDATE catalog_entities SET type='trace' WHERE id=?").run(target.targetDocumentId);
+  await expect(resolve(target)).rejects.toThrow(/trace.*binding/i);
+});
 
 function catalog(path: string, fileKind = 'genbank') {
   db.prepare(
@@ -721,7 +740,9 @@ describe('native sequence document lookup without a view', () => {
 
   it('refuses a replaced package with another identity', async () => {
     await managed('another-document');
-    await expect(resolve(target)).rejects.toThrow(/identity/i);
+    await expect(resolve(target)).rejects.toThrow(
+      'SEQUENCE_DOCUMENT_BINDING_CHANGED: The package on disk does not match the target document identity.'
+    );
   });
 
   it('requires package migration before native editing and leaves the old format untouched', async () => {

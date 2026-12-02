@@ -38,6 +38,21 @@ export async function startAlignmentCoverageOperation(
   }
 }
 
+export async function waitForStartedAlignmentCoverageOperation(
+  input: AlignmentCoverageInput,
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
+  const existing = startsByInput.get(coverageInputKey(input));
+  if (!existing) return;
+
+  const operation = await existing.started;
+  const settled = await managedOperations.waitForTerminal(operation.id, { signal });
+  if (settled.state !== 'succeeded' || settled.result_status !== 'available') {
+    throw new Error(settled.error?.message ?? 'Overview coverage preparation failed.');
+  }
+}
+
 function pruneSettledStarts(): void {
   for (const [key, entry] of startsByInput) {
     if (entry.admitted && !currentReusableSnapshot(entry.admitted)) startsByInput.delete(key);
@@ -76,19 +91,24 @@ function stableJson(value: unknown): string {
 async function submitAlignmentCoverageOperation(
   input: AlignmentCoverageInput
 ): Promise<OperationSnapshot> {
-  return managedOperations.startRegisteredOperation(async ({ scopeId, submissionKey }) => {
-    const response =
-      await startAlignmentCoveragePreparationOperationOperationsAlignmentCoveragePreparationPost({
-        submission_key: submissionKey,
-        subject: { scope_id: scopeId },
-        input,
-      });
-    if (response.status !== 202) {
-      throw new Error(response.data.detail.message);
+  return managedOperations.startRegisteredOperation(
+    async ({ apiClient, scopeId, submissionKey }) => {
+      const response =
+        await startAlignmentCoveragePreparationOperationOperationsAlignmentCoveragePreparationPost(
+          {
+            submission_key: submissionKey,
+            subject: { scope_id: scopeId },
+            input,
+          },
+          apiClient.options()
+        );
+      if (response.status !== 202) {
+        throw new Error(response.data.detail.message);
+      }
+      if (response.data.kind !== OPERATION_KIND || response.data.subject.scope_id !== scopeId) {
+        throw new Error('The operation owner returned an invalid alignment-coverage job.');
+      }
+      return response.data;
     }
-    if (response.data.kind !== OPERATION_KIND || response.data.subject.scope_id !== scopeId) {
-      throw new Error('The operation owner returned an invalid alignment-coverage job.');
-    }
-    return response.data;
-  });
+  );
 }

@@ -11,14 +11,14 @@ import type { ManagedCatalogHeadIndex, ManagedHeadFile } from '../shared/workspa
 import type { WorkspaceReconcileResult } from './workspace-reconcile-result';
 import { resolveSavedResidueSelectionArtifact } from '../db/saved-residue-selection-artifact';
 import { isSequencePackageMetaPath, sequencePackagePaths } from '../db/sequence-package';
-import type { ManagedSequenceDocumentRef } from '../shared/managed-sequence-document';
+import type { ManagedSequenceDocumentRef } from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 import { isNotebookPackageMetaPath } from '../db/notebook-package';
 import { applyExternalMovesForRoot, type CurrentRegistryFile } from './external-move-reconcile';
 import {
   cooperateWithRendererInteraction,
   rendererInteractionCooperationIfNeeded,
 } from '../lib/renderer-interaction-activity';
-import { pathRelativeToBoundary } from '../shared/path-boundary';
+import { pathRelativeToBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import {
   isManagedEntityArtifactPath,
   isManagedPrimerArtifactPath,
@@ -167,13 +167,15 @@ export async function indexWorkspaceHeadIntoCatalog(
   const preserveRelPaths = knownBeforeHeadRead
     .map((file) => pathRelativeToBoundary(file.path, repoPath))
     .filter((path): path is string => path !== null && path !== '');
-  const { files, scannedFileCount, visibleFileCount, healedFileCount } = await readHead(
-    repoPath,
-    preserveRelPaths
-  );
+  const { files, scannedFileCount, visibleFileCount, healedFileCount, migrationIssues } =
+    await readHead(repoPath, preserveRelPaths);
   result.scanned = scannedFileCount;
   result.visibleFileCount = visibleFileCount;
   result.healedFileCount = healedFileCount ?? 0;
+  result.migrationIssues = migrationIssues ?? [];
+  result.errors.push(
+    ...result.migrationIssues.map(({ path, reason }) => ({ path, message: reason }))
+  );
   signal?.throwIfAborted();
   await cooperateWithRendererInteraction(scanWorkUnits, { signal });
   const notebookPackageRoots = await collectNotebookPackageRoots(files, cooperate);

@@ -1,17 +1,20 @@
 import type { OligoOrderType } from '../oligo-modifications';
-import type { TmConditions, TmModel } from '../../design/public/algorithms/tm-model';
-import { isOwczarzyModel } from '../../design/public/algorithms/tm-model';
+import type {
+  TmConditions,
+  TmModel,
+} from '@waypoint/scientific-artifacts/shared/primers/tm/tm-model';
+import { isOwczarzyModel } from '@waypoint/scientific-artifacts/shared/primers/tm/tm-model';
 import type { UsePrimerTmResult } from '../hooks/usePrimerTm';
 import type { PrimerDirection } from '../types';
 import { PrimerLengthField } from './PrimerLengthField';
-import { TmModelSelect } from '../../design/public/components/TmModelSelect';
-import { OwczarzyConditionsFields } from '../../design/public/components/OwczarzyConditionsFields';
+import { TmModelSelect } from '../../../components/cloning/TmModelSelect';
+import { OwczarzyConditionsFields } from '../../../components/cloning/OwczarzyConditionsFields';
 
 const MIN_PRIMER_LENGTH = 10;
 
 function primerFormSegClass(active: boolean): string {
   return `rounded px-1 py-1 text-xs transition-colors ${
-    active ? 'bg-bg font-medium text-fg shadow-sm' : 'text-fg-muted hover:text-fg'
+    active ? 'bg-bg font-medium text-fg shadow-sm' : 'text-fg-muted wp-interactive'
   }`;
 }
 

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { decodeBundleFileContent } from '@waypoint/share-bundle';
-import { isSafeWorkspaceRelativePath } from '../shared/path-boundary';
+import { isSafeWorkspaceRelativePath } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import { createDesktopSyncClient, type DesktopSyncClient } from './desktop-sync-client';
 import type { OrgRegistryRecordReview } from './org-registry-record-sync';
 import { listWorkspaceSyncHistory } from './workspace-sync-history';
@@ -72,7 +72,7 @@ export async function readOrganizationSavedPrimerSnapshot(
     );
     for (const version of history.versions) {
       let content: Uint8Array;
-      if (version.representation === 'manifest_v1') {
+      if (version.representation !== 'bundle_v1') {
         const detail = await projects.downloadManifestVersion!(homeWorkspaceId, version.id);
         if (detail.version.contentSha256 !== version.contentSha256)
           throw new Error('The saved project version changed while its manifest was read.');

@@ -1,3 +1,6 @@
+import { Button } from '../../../../../components/ui';
+import { extensionCaptureReason } from '../molstar/extension-render-capture';
+import { MenuNativeSelect } from '@waypoint/ui-components';
 import {
   toUserMessage,
   userMessage,
@@ -37,6 +40,7 @@ type Props = {
   attrs: Structure3dAttrs;
   plugin: MolstarPlugin | null;
   ready: boolean;
+  extensionActive?: boolean;
   onSelect: (index: number) => void;
   onRestore: (reference: DBEntityReference, view: MolecularView) => void;
 };
@@ -122,6 +126,7 @@ export function MolecularPresentationControls({
   attrs,
   plugin,
   ready,
+  extensionActive,
   onSelect,
   onRestore,
 }: Props) {
@@ -390,7 +395,7 @@ export function MolecularPresentationControls({
     setError(null);
     setWarning(null);
     try {
-      const { handleMolSaveView } = await import('../../../../agent-bridge/public/structure-tools');
+      const { handleMolSaveView } = await import('../../../../agent-bridge/structure-tools/index');
       const result = await handleMolSaveView(
         {
           structureViewId: structureId,
@@ -470,14 +475,14 @@ export function MolecularPresentationControls({
       let snapshot = base;
       let documentReference = (
         await (
-          await import('../../../../molecular-documents/public/services')
+          await import('../../../../molecular-documents/services')
         ).inspectMolecularDocumentBinding(
           useStructure3dStore.getState().expandedStructures[structureId]?.data ?? attrs
         )
       ).documentReference;
       if (!snapshot || !matchesCurrentView(snapshot.view, 'capture-current', true)) {
         const { handleMolSaveView } =
-          await import('../../../../agent-bridge/public/structure-tools');
+          await import('../../../../agent-bridge/structure-tools/index');
         const result = await handleMolSaveView({
           structureViewId: structureId,
           title,
@@ -529,16 +534,16 @@ export function MolecularPresentationControls({
           disabled={!ready || busy}
         />
       )}
-      <button
+      <Button
         type="button"
-        className={button}
+        variant="compact-secondary"
         disabled={!nativeReady || busy}
-        title="Record the current view in a notebook"
+        title={extensionActive ? extensionCaptureReason : 'Record the current view in a notebook'}
         onClick={openNotebook}
         data-testid="presentation-notebook"
       >
         Notebook
-      </button>
+      </Button>
       {base && (
         <button
           type="button"
@@ -553,15 +558,16 @@ export function MolecularPresentationControls({
           History
         </button>
       )}
-      <button
+      <Button
         type="button"
-        className={button}
+        variant="compact-secondary"
         disabled={!nativeReady || busy || !dirty || projectBaselinePending}
         onClick={() => void save()}
+        title={extensionActive ? extensionCaptureReason : undefined}
         data-testid="presentation-save"
       >
         Save
-      </button>
+      </Button>
       {dirty && (
         <span
           role="status"
@@ -620,19 +626,21 @@ export function MolecularPresentationControls({
               </p>
               <label className="grid gap-1">
                 Notebook
-                <select
-                  aria-label="Notebook destination"
-                  value={notebookId}
-                  onChange={(event) => setNotebookId(event.target.value)}
-                  className="rounded border border-border bg-bg px-2 py-1"
-                >
-                  <option value="new">New notebook</option>
-                  {notebooks.map((page) => (
-                    <option key={page.id} value={page.id}>
-                      {page.title}
-                    </option>
-                  ))}
-                </select>
+                <span className="inline-block min-w-0">
+                  <MenuNativeSelect
+                    density="compact"
+                    aria-label="Notebook destination"
+                    value={notebookId}
+                    onChange={(event) => setNotebookId(event.target.value)}
+                  >
+                    <option value="new">New notebook</option>
+                    {notebooks.map((page) => (
+                      <option key={page.id} value={page.id}>
+                        {page.title}
+                      </option>
+                    ))}
+                  </MenuNativeSelect>
+                </span>
               </label>
               {notebookId === 'new' && (
                 <>
@@ -650,20 +658,22 @@ export function MolecularPresentationControls({
                   {roots.length > 1 && (
                     <label className="grid gap-1">
                       Project
-                      <select
-                        aria-label="Notebook project"
-                        value={notebookRoot}
-                        onChange={(event) => setNotebookRoot(event.target.value)}
-                        required
-                        className="rounded border border-border bg-bg px-2 py-1"
-                      >
-                        <option value="">Choose project</option>
-                        {roots.map((root) => (
-                          <option key={root.path} value={root.path}>
-                            {root.name}
-                          </option>
-                        ))}
-                      </select>
+                      <span className="inline-block min-w-0">
+                        <MenuNativeSelect
+                          density="compact"
+                          aria-label="Notebook project"
+                          value={notebookRoot}
+                          onChange={(event) => setNotebookRoot(event.target.value)}
+                          required
+                        >
+                          <option value="">Choose project</option>
+                          {roots.map((root) => (
+                            <option key={root.path} value={root.path}>
+                              {root.name}
+                            </option>
+                          ))}
+                        </MenuNativeSelect>
+                      </span>
                     </label>
                   )}
                 </>

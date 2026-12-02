@@ -1,3 +1,4 @@
+import { emitDesktopEvent } from '../../../shared/desktop-event-bus';
 import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import { Tab } from './Tab';
 import { TabContextMenu } from './TabContextMenu';
@@ -9,14 +10,14 @@ import { useWorkspaceStore } from '../../../stores/workspaceStore';
 import { useGitStatus } from '../../../hooks/useGitStatus';
 import type { GitFileStatus } from '../../workspace/public/git';
 import type { Tab as TabType } from '../types';
-import { pathRelativeToBoundary } from '../../../shared/path-boundary';
-import { findContainingPathBoundary } from '../../../shared/path-boundary';
+import { pathRelativeToBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
+import { findContainingPathBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import { soleWritableProjectRoot } from '../../../shared/project-root-selection';
 import { CanvasTabStrip } from './CanvasTabStrip';
 import { requestManagedSequenceRename } from '../../sequence/public/managed-sequence-rename';
 import { projectTabStripTab } from '../tab-menu-presentation';
-
-const INSERT_GAP_WIDTH = 80;
+import { useSequenceStore } from '../../sequence/store';
+import { sequenceDocumentKey } from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 
 interface TabBarProps {
   tabs: TabType[];
@@ -35,6 +36,15 @@ export const TabBar = React.memo(function TabBar({
   onCloseTab,
   onReorderTab,
 }: TabBarProps) {
+  useSequenceStore((state) =>
+    tabs
+      .map((tab) =>
+        tab.sequenceDocument
+          ? (state.sequences[sequenceDocumentKey(tab.sequenceDocument)]?.molecule ?? '')
+          : ''
+      )
+      .join('|')
+  );
   const [contextMenu, setContextMenu] = useState<{
     tabId: string;
     position: { x: number; y: number };
@@ -47,7 +57,7 @@ export const TabBar = React.memo(function TabBar({
   const isDragging = useDragStore((s) => s.isDragging);
   const dropTargetPanelId = useDragStore((s) => s.dropTargetPanelId);
   const dropInsertIndex = useDragStore((s) => s.dropInsertIndex);
-  const dragTabId = useDragStore((s) => s.dragTabId);
+  const dragFromPanelId = useDragStore((s) => s.dragFromPanelId);
 
   const updateTab = useCanvasStore((s) => s.updateTab);
   const renamePageArtifact = usePageStore((s) => s.renamePageArtifact);
@@ -101,11 +111,7 @@ export const TabBar = React.memo(function TabBar({
             const effectiveLabel = usePageStore.getState().pages[tab.entityId]?.title ?? newLabel;
             updateTab(panelId, tabId, { label: effectiveLabel });
             if (artifact) {
-              window.dispatchEvent(
-                new CustomEvent('waypoint:workspace-files-changed', {
-                  detail: { path: artifact.path },
-                })
-              );
+              emitDesktopEvent("waypoint:workspace-files-changed", { path: artifact.path });
             }
           } catch (err) {
             console.warn('[TabBar] Failed to rename backing notebook artifact:', err);
@@ -123,18 +129,6 @@ export const TabBar = React.memo(function TabBar({
   const handleCancelRename = useCallback(() => {
     setEditingTabId(null);
   }, []);
-
-  const showTrailingGap = useMemo(() => {
-    if (!isDragging || dropTargetPanelId !== panelId || dropInsertIndex === null) {
-      return false;
-    }
-    const isAtEnd = dropInsertIndex >= tabs.length;
-    const draggedTabInThisPanel = tabs.some((t) => t.id === dragTabId);
-    if (draggedTabInThisPanel) {
-      return dropInsertIndex >= tabs.length - 1;
-    }
-    return isAtEnd;
-  }, [isDragging, dropTargetPanelId, panelId, dropInsertIndex, tabs, dragTabId]);
 
   useEffect(() => {
     if (isDragging) {
@@ -184,6 +178,12 @@ export const TabBar = React.memo(function TabBar({
     return null;
   }
 
+  const boundary =
+    dropTargetPanelId === panelId && dragFromPanelId !== panelId ? dropInsertIndex : null;
+  const atEnd = boundary === tabs.length;
+  const markerIndex = atEnd ? tabs.length - 1 : boundary;
+  const markerEdge = atEnd ? 'after' : 'before';
+
   return (
     <CanvasTabStrip
       panelId={panelId}
@@ -219,6 +219,7 @@ export const TabBar = React.memo(function TabBar({
           tab={projectTabStripTab(tab)}
           panelId={panelId}
           index={index}
+          insertMarker={index === markerIndex ? markerEdge : undefined}
           isActive={tab.id === activeTabId}
           isBeforeActive={activeIndex > 0 && index === activeIndex - 1}
           isAfterActive={activeIndex >= 0 && index === activeIndex + 1}
@@ -233,16 +234,6 @@ export const TabBar = React.memo(function TabBar({
           onCancelRename={handleCancelRename}
         />
       ))}
-      {}
-      {showTrailingGap && (
-        <div
-          style={{
-            width: `${INSERT_GAP_WIDTH}px`,
-            transition: 'width 150ms ease-out',
-          }}
-          className="flex-shrink-0"
-        />
-      )}
     </CanvasTabStrip>
   );
 });

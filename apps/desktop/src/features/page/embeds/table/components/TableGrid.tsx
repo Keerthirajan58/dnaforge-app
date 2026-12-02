@@ -96,20 +96,29 @@ function isInRange(row: number, col: number, range: SelectionRange | null | unde
 
 const EMPTY_CELL: Cell = { value: '', type: 'text' };
 
-function headerColumnAt(element: Element | null, cols: number): number | null {
-  const colAttr = element
-    ?.closest('[data-table-header-col]')
-    ?.getAttribute('data-table-header-col');
+function headerColumnAt(
+  root: HTMLElement | null,
+  element: Element | null,
+  cols: number
+): number | null {
+  if (!root || !element || !root.contains(element)) return null;
+  const header = element.closest('[data-table-header-col]');
+  if (!header || !root.contains(header)) return null;
+  const colAttr = header.getAttribute('data-table-header-col');
   if (!colAttr) return null;
   const column = Number(colAttr);
   return Number.isInteger(column) && column >= 0 && column < cols ? column : null;
 }
 
 function cellPositionAt(
+  root: HTMLElement | null,
   element: Element | null,
   cols: number
 ): { row: number; column: number } | null {
-  const positionAttr = element?.closest('[data-cell-position]')?.getAttribute('data-cell-position');
+  if (!root || !element || !root.contains(element)) return null;
+  const cell = element.closest('[data-cell-position]');
+  if (!cell || !root.contains(cell)) return null;
+  const positionAttr = cell.getAttribute('data-cell-position');
   if (!positionAttr) return null;
 
   const [row, column] = positionAttr.split(',').map(Number);
@@ -119,12 +128,14 @@ function cellPositionAt(
 }
 
 function headerColumnNearestX(
+  root: HTMLElement | null,
   clientX: number,
   kind: HeaderSelectionSegment,
   cols: number
 ): number | null {
+  if (!root) return null;
   const headers = Array.from(
-    document.querySelectorAll<HTMLElement>(
+    root.querySelectorAll<HTMLElement>(
       `[data-table-header-kind="${kind}"][data-table-header-col]`
     )
   )
@@ -212,6 +223,7 @@ interface TableGridProps {
   showColumnLabels?: boolean;
 
   referenceWorkspaceRoot?: string;
+  referenceNotebookPageId?: string;
 
   onColumnLabelChange?: (column: number, label: string) => void;
 
@@ -266,6 +278,7 @@ export function TableGrid({
   showCoordinateHeaders = true,
   showColumnLabels,
   referenceWorkspaceRoot,
+  referenceNotebookPageId,
   onColumnLabelChange,
   onColumnResize,
   onRowResize,
@@ -453,6 +466,7 @@ export function TableGrid({
     onColumnResize,
   });
 
+  const gridRef = useRef<HTMLDivElement>(null);
   const gridScrollRef = useRef<HTMLDivElement>(null);
   const gridWidthLayoutKey = `${totalCols}:${JSON.stringify(columnWidths)}`;
   const overflowsX = useOverflowXWhenNeeded(gridScrollRef, gridWidthLayoutKey);
@@ -595,15 +609,16 @@ export function TableGrid({
       headerDragRef.current = { kind, anchorCol: column };
 
       const extendToPointer = (pointerEvent: MouseEvent) => {
+        const root = gridRef.current;
         const element =
           typeof document.elementFromPoint === 'function'
             ? document.elementFromPoint(pointerEvent.clientX, pointerEvent.clientY)
             : null;
-        const targetCell = cellPositionAt(element, cols);
+        const targetCell = cellPositionAt(root, element, cols);
         const targetColumn =
           targetCell?.column ??
-          headerColumnAt(element, cols) ??
-          headerColumnNearestX(pointerEvent.clientX, kind, cols);
+          headerColumnAt(root, element, cols) ??
+          headerColumnNearestX(root, pointerEvent.clientX, kind, cols);
         if (targetColumn === null) return;
         extendHeaderSelectionToColumn(targetColumn, targetCell?.row ?? COLUMN_LABEL_SELECTION_ROW);
       };
@@ -742,8 +757,6 @@ export function TableGrid({
   const formulaRefAnchorRef = useRef<CellPosition | null>(null);
 
   const focusSinkRef = useRef<HTMLInputElement>(null);
-
-  const gridRef = useRef<HTMLDivElement>(null);
 
   const commitEdit = useCallback(
     (navigateDirection?: 'down' | 'right', options: { restoreFocus?: boolean } = {}) => {
@@ -1451,7 +1464,7 @@ export function TableGrid({
                             ? 'cursor-default text-fg-muted/30'
                             : columnSelected
                               ? 'cursor-pointer text-accent'
-                              : 'cursor-pointer text-fg-muted hover:bg-bg-muted hover:text-fg'
+                              : 'cursor-pointer text-fg-muted wp-interactive '
                         }`}
                         title={`Select column ${columnLabel}`}
                         aria-label={`Select column ${columnLabel}`}
@@ -1611,7 +1624,7 @@ export function TableGrid({
                                   : labelSelected
                                     ? 'cursor-pointer text-accent'
                                     : canEditColumnLabels
-                                      ? 'cursor-pointer text-fg hover:bg-bg-muted'
+                                      ? 'cursor-pointer text-fg wp-interactive'
                                       : 'cursor-pointer text-fg'
                               }`}
                               title={
@@ -1698,7 +1711,7 @@ export function TableGrid({
                             ? 'text-fg-muted/30'
                             : rowSelected
                               ? 'cursor-pointer text-accent'
-                              : 'cursor-pointer text-fg-muted hover:text-fg'
+                              : 'cursor-pointer text-fg-muted wp-interactive'
                         }`}
                         title={isGhostRow ? undefined : `Select row ${displayRowNum}`}
                       >
@@ -1779,6 +1792,7 @@ export function TableGrid({
                             editingValue={isEditingThisCell ? editingState.value : ''}
                             editInputRef={isEditingThisCell ? editInputRef : undefined}
                             referenceWorkspaceRoot={referenceWorkspaceRoot}
+                            referenceNotebookPageId={referenceNotebookPageId}
                             cellRef={getCellRef(rowIndex, colIndex)}
                           />
                         </td>

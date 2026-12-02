@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import type {
   LimsRecordRelationshipTarget,
   LimsRecordRelationshipTargetPage,
-} from '../../../../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 import { queryLimsRecordRelationshipTargets } from '../../operations';
 import { RegistryRecordValue } from './RegistryRecordFields';
 
@@ -137,7 +137,7 @@ export function RegistryRelationshipInput({
                   <li key={target.id}>
                     <button
                       type="button"
-                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-2 text-left hover:bg-bg-subtle focus-visible:outline focus-visible:outline-accent"
+                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-2 text-left wp-interactive "
                       onClick={() => {
                         onChange(target);
                         close();

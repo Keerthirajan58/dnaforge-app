@@ -1,8 +1,8 @@
-import { useDocumentLifecycle } from '../../../shared/use-document-lifecycle';
+import { useDocumentLifecycle } from '../../../hooks/use-document-lifecycle';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
-import type { Tab } from '../../canvas/public/types';
-import { useCanvasStore } from '../../canvas/public/store';
-import { requestTabClose } from '../../canvas/public/artifact-document-lifecycle';
+import type { Tab } from '../../canvas/types';
+import { useCanvasStore } from '../../canvas/store';
+import { requestTabClose } from '../../canvas/artifact-document-lifecycle';
 import { EntityDetails } from '../../entity-details/public/EntityDetails';
 import { getEntityDetailsSession } from '../../entity-details/public/session';
 import {
@@ -23,23 +23,18 @@ export function EntityRecordTab({ tab, panelId }: { tab: Tab; panelId: string })
     else if (state.error) failReadableContent(tab.entityId);
   }, [state.loading, state.definition, state.error, tab.entityId]);
 
+  useEffect(() => {
+    const artifact = state.definition?.savedRecord?.loaded.artifact;
+    if (!artifact || artifact.id !== tab.entityId || artifact.kind === tab.entityKind) return;
+    updateTab(panelId, tab.id, { entityKind: artifact.kind });
+  }, [state.definition, tab.entityId, tab.entityKind, tab.id, panelId, updateTab]);
+
   useDocumentLifecycle({
     target: { kind: 'tab', tabId: tab.id },
     tabId: tab.id,
+    readRevision: session.readRevision,
     isDirty: () => session.dirty || session.getSnapshot().completionPending,
-    save: async () => {
-      if (tab.readOnly) return false;
-      if (session.getSnapshot().completionPending) await session.retryCompletion();
-      else await session.save();
-      const current = session.getSnapshot();
-      return (
-        !session.dirty &&
-        !current.saving &&
-        !current.requiresReload &&
-        !current.completionPending &&
-        !current.mutationBlock
-      );
-    },
+    save: async () => !tab.readOnly && session.saveForClose(),
     discard: () => session.discard(),
   });
 

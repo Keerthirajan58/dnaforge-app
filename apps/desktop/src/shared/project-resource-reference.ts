@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { isSafeWorkspaceRelativePath } from './path-boundary';
+import type { EntityColorContext } from './entity-color-family';
+import { isSafeWorkspaceRelativePath } from '@waypoint/scientific-artifacts/shared/path-boundary';
 
 const identity = z
   .string()
@@ -38,6 +39,7 @@ export interface ResolvedProjectResourceReference {
   path: string;
   entityType: string;
   label: string;
+  iconContext?: EntityColorContext;
 }
 export interface ResolveNotebookResourceReferenceRequest {
   documentId: string;

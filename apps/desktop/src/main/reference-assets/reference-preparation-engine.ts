@@ -98,6 +98,8 @@ import {
   type PreparedSourceIdentitySet,
 } from './prepared-reference-source-receipt';
 import { materializePreparedReferenceAssembly } from './prepared-reference-assembly-materializer';
+import { forkPreparedReferenceSourceGeneration } from './fork-prepared-reference-source';
+import { createReferenceGenerationId } from './reference-generation-ownership';
 import { HOSTED_REFERENCE_CATALOG_V1 } from './hosted-reference-catalog';
 import {
   matureHostedPreparedReferenceSemanticsV1,
@@ -121,6 +123,10 @@ import {
   execDnaIndexerFile,
   runDnaIndexerAssemblyIngestProcess,
 } from './dna-indexer-process';
+import {
+  findExecutableNativeHelper,
+  parseHelperSchemaVersion,
+} from './native-helper-binary';
 
 export type ReferenceAssetPreparationCommand = 'status' | 'ensure' | 'verify';
 const REFERENCE_SOURCE_RECEIPT_FILE = LOCAL_PREPARED_REFERENCE_SOURCE_RECEIPT_FILE;
@@ -577,19 +583,9 @@ async function ensureReferenceAssetPreparation(params: {
       sourceGenerationRoot,
     };
   }
-  if (currentReady && sourceGenerationRoot) {
-    return {
-      result: {
-        status: 'needs-refresh',
-        reason: 'verification-failed',
-        message:
-          'This profile inherited a read-only reference publication whose derived products need refresh.',
-      },
-      publication,
-      sourceGenerationRoot,
-    };
-  }
-  if (input.publishedEntry) {
+  const inheritedSourceRoot =
+    currentFamily && sourceGenerationRoot && inheritedPublication ? sourceGenerationRoot : null;
+  if (input.publishedEntry && !inheritedSourceRoot) {
     return {
       result: {
         status: 'needs-refresh',
@@ -606,7 +602,7 @@ async function ensureReferenceAssetPreparation(params: {
   if (!indexer) {
     throw new Error('Reference preparation requires an available dna-indexer helper.');
   }
-  publication = newReferenceAssetPublication(entry.assetCacheKey);
+  publication = newReferenceAssetPublication(entry.assetCacheKey, publicationWorkspaceRoot);
   sourceGenerationRoot = referenceAssetPublicationSourceRoot(workspaceRoot, publication);
   assertAtOrBelow(workspaceRoot, sourceGenerationRoot, 'Reference source generation');
   const initialPublication = publication;
@@ -615,7 +611,13 @@ async function ensureReferenceAssetPreparation(params: {
   const transaction = await runSourceFirstReferenceGenerationTransaction({
     prepareSource: async () => {
       await reserveReferenceAssetGenerationRoot(workspaceRoot, generatedSourceRoot);
-      if (preparation) {
+      if (inheritedSourceRoot) {
+        await forkPreparedReferenceSourceGeneration({
+          entry: sourceOwner,
+          sourceGenerationRoot: inheritedSourceRoot,
+          destinationGenerationRoot: generatedSourceRoot,
+        });
+      } else if (preparation) {
         const semanticCandidates = await materializePreparedReferenceAssembly(
           preparation,
           generatedSourceRoot,
@@ -647,15 +649,13 @@ async function ensureReferenceAssetPreparation(params: {
           report
         );
       }
-      const preparedSources = await inspectPreparedReferenceSources(
-        sourceOwner,
-        projectRoot,
-        generatedSourceRoot
-      );
+      const preparedSources = inheritedSourceRoot
+        ? await inspectCommittedPreparedReferenceSources(sourceOwner, generatedSourceRoot)
+        : await inspectPreparedReferenceSources(sourceOwner, projectRoot, generatedSourceRoot);
       if (preparedSources.status === 'stale') {
         throw new Error(preparedSources.message);
       }
-      if (preparation) {
+      if (preparation && !inheritedSourceRoot) {
         await writePreparedReferenceDefinition(preparation, generatedSourceRoot, maturedSemantics);
       }
       const sourceFingerprint = await preparedSourceMaterializationFingerprint(
@@ -836,7 +836,11 @@ export async function runReferenceAssetPreparation(
         }))
       : null;
   const writerLease = indexer
-    ? await acquireReferenceAssetWriterLock(workspaceRoot, indexer.binary)
+    ? publicationWorkspaceRoot === workspaceRoot
+      ? await acquireReferenceAssetWriterLock(workspaceRoot, indexer.binary)
+      : await acquireReferenceAssetWriterLock(workspaceRoot, indexer.binary, {
+          allowedCommitRoots: [publicationWorkspaceRoot],
+        })
     : null;
   try {
     const sourceBuildFingerprint = input.sourceBuildFingerprint;
@@ -939,11 +943,14 @@ async function readReferenceAssetPublication(
   return null;
 }
 
-function newReferenceAssetPublication(assetCacheKey: string): ReferenceAssetPublicationV1 {
+function newReferenceAssetPublication(
+  assetCacheKey: string,
+  publicationAssemblyRoot: string
+): ReferenceAssetPublicationV1 {
   return {
     contract: REFERENCE_ASSET_PUBLICATION_V1,
     assetCacheKey,
-    publicationId: randomUUID(),
+    publicationId: createReferenceGenerationId(publicationAssemblyRoot),
     sourceMaterializationFingerprint: '0'.repeat(64),
     publishedAtMs: Date.now(),
   };
@@ -1313,11 +1320,9 @@ async function inspectPublishedReferenceSources(
   projectRoot: string,
   sourceGenerationRoot: string
 ): Promise<PreparedSourceInspection> {
-  const prepared = await inspectPreparedReferenceSources(
-    sourceOwner,
-    projectRoot,
-    sourceGenerationRoot
-  );
+  const prepared = sourceOwner.members.every((member) => member.importSource)
+    ? await inspectPreparedReferenceSources(sourceOwner, projectRoot, sourceGenerationRoot)
+    : await inspectCommittedPreparedReferenceSources(sourceOwner, sourceGenerationRoot);
   if (prepared.status === 'stale') return prepared;
   const fingerprint = await preparedSourceMaterializationFingerprint(
     sourceOwner,
@@ -2019,49 +2024,19 @@ async function resolveDnaIndexerBinary(
   projectRoot: string,
   explicitBinary?: string
 ): Promise<string> {
-  const explicit = explicitBinary ?? process.env.DNA_INDEXER_PATH;
-  if (explicit) {
-    await access(explicit, fsConstants.X_OK);
-    return resolve(explicit);
-  }
-  const suffix =
-    process.platform === 'darwin' && process.arch === 'arm64'
-      ? 'aarch64-apple-darwin'
-      : process.platform === 'darwin' && process.arch === 'x64'
-        ? 'x86_64-apple-darwin'
-        : process.platform === 'linux' && process.arch === 'x64'
-          ? 'x86_64-unknown-linux-musl'
-          : process.platform === 'win32' && process.arch === 'x64'
-            ? 'x86_64-pc-windows-msvc'
-            : null;
-  if (!suffix)
-    throw new Error(`dna-indexer is unsupported on ${process.platform}/${process.arch}.`);
-  const helperName = `dna-indexer-${suffix}${process.platform === 'win32' ? '.exe' : ''}`;
-  const candidates = [
-    ...(process.env.DNAFORGE_HELPERS_DIR
-      ? [resolve(process.env.DNAFORGE_HELPERS_DIR, helperName)]
-      : []),
-    resolve(projectRoot, 'apps/desktop/resources/helpers', helperName),
-    resolve(
-      projectRoot,
-      'target/release',
-      `dna-indexer${process.platform === 'win32' ? '.exe' : ''}`
-    ),
-  ];
-  for (const candidate of candidates) {
-    try {
-      await access(candidate, fsConstants.X_OK);
-      return candidate;
-    } catch {}
-  }
-  throw new Error(`dna-indexer executable not found. Searched: ${candidates.join(', ')}`);
+  return findExecutableNativeHelper({
+    helperName: 'dna-indexer',
+    envVar: 'DNA_INDEXER_PATH',
+    explicitPath: explicitBinary,
+    repoRoot: projectRoot,
+  });
 }
 
 async function requireCompatibleDnaIndexer(binary: string): Promise<string> {
   const { stdout } = await execDnaIndexerFile(binary, ['--version'], 5_000);
-  const version = stdout.trim();
-  if (!new RegExp(`\\bschema ${DNA_INDEXER_SCHEMA}\\b`).test(version)) {
-    throw new Error(`Incompatible dna-indexer: ${version || 'missing version output'}`);
+  const parsed = parseHelperSchemaVersion(stdout);
+  if (!parsed || parsed.schemaVersion !== DNA_INDEXER_SCHEMA) {
+    throw new Error(`Incompatible dna-indexer: ${stdout.trim() || 'missing version output'}`);
   }
-  return version;
+  return parsed.raw;
 }

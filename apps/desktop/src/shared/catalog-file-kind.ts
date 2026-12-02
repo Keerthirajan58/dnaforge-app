@@ -3,7 +3,7 @@ import { isForgePackageMetaPath } from './forge-package-path';
 import {
   ENTITY_RECORD_ARTIFACT_SUFFIX,
   MOLECULAR_DOCUMENT_FILE_SUFFIX,
-} from './registry-file-types';
+} from '@waypoint/scientific-artifacts/shared/registry-file-types';
 import { scientificPackageKindForMetaPath } from './scientific-package';
 
 export const TEXT_SEQUENCE_FILE_KINDS = ['genbank', 'fasta', 'fastq'] as const;
@@ -65,6 +65,7 @@ export function inferCatalogFileKind(filePath: string): string {
   if (lowerName.endsWith('.wpnote.json')) return 'waypoint-notebook';
   if (lowerName.endsWith('.wpdesign.json')) return 'waypoint-design';
   if (lowerName.endsWith('.wpselection.json')) return 'waypoint-residue-selection';
+  if (isForgePackageMetaPath(filePath, 'table.json')) return 'dnaforge-table';
   if (
     lowerName === NOTEBOOK_PACKAGE_META_NAME &&
     isForgePackageMetaPath(filePath, NOTEBOOK_PACKAGE_META_NAME)
@@ -98,6 +99,7 @@ export function inferCatalogFileKind(filePath: string): string {
 
 const MANAGED_CATALOG_HEAD_KINDS = new Set([
   'dnaforge-molecular-document',
+  'dnaforge-table',
   'genbank',
   'fasta',
   'fastq',
@@ -152,4 +154,8 @@ export function isVisibleManagedHeadFile(relPath: string): boolean {
     .slice(separator + 1)
     .toLowerCase()
     .endsWith('.waypoint.json');
+}
+
+export function isSavedEntityMember(path: string): boolean {
+  return path.split(/[\\/]/).includes('.forge') || isManagedCatalogHeadCandidate(path);
 }

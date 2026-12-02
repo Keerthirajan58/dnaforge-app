@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { openSqliteConnection } from './sqlite-connection';
 import { app } from 'electron';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -88,10 +88,11 @@ export async function restoreScientificCloudRecoveryInIsolatedProfile(input: {
       });
       if (existing && (!existing.isFile() || existing.isSymbolicLink()))
         throw new Error('Scientific recovery database is not owned regular storage.');
-      const db = new Database(databasePath);
+      const db = openSqliteConnection(databasePath);
       try {
         db.pragma('foreign_keys = ON');
         db.pragma('journal_mode = WAL');
+        db.pragma('synchronous = FULL');
         ensureSchema(db, databasePath);
         const key = 'scientific-cloud-recovery-target';
         const previous = db.prepare('SELECT value FROM settings WHERE key=?').get(key) as

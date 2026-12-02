@@ -1,6 +1,6 @@
 import { hasWorkspaceScope, scopedProjectionId } from './workspace-scoped-identity';
 import { CATALOG_ENTITY_TYPES, type CatalogEntityType } from './catalog-entity';
-import { REGISTRY_ARTIFACT_SEARCH_PROJECTION_KEY } from './registry-file-types';
+import { REGISTRY_ARTIFACT_SEARCH_PROJECTION_KEY } from '@waypoint/scientific-artifacts/shared/registry-file-types';
 
 export type CatalogStorageType = 'file' | 'database' | 'localStorage' | 'sidecar' | 'external';
 export type CatalogEntityStatus = 'active' | 'missing' | 'archived' | 'conflict';
@@ -152,6 +152,12 @@ export interface CatalogProjectionClearResult {
   links: number;
   events: number;
 }
+
+export const CATALOG_RESET_RETAINED_MESSAGE =
+  'Recovery requires an empty workspace catalog. The populated catalog and its history were preserved.';
+
+export const CATALOG_ROLLBACK_RETAINED_MESSAGE =
+  'The catalog entity was already committed. Its record and file were preserved.';
 
 export interface CatalogEntityRollbackRequest {
   entityId: string;

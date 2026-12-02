@@ -7,7 +7,9 @@ export type {
   TrackHoverArgs,
   TrackHitResult,
   PixiLinearTrackRenderer,
+  SupplementalLinearTrack,
   TrackCoverageDepthSnapshot,
+  TrackReadPresentationSnapshot,
 } from './types';
 
 export { TrackDataStore } from './track-data-store';

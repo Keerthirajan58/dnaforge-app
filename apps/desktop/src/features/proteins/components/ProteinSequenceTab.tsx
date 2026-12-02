@@ -1,5 +1,6 @@
+import { emitDesktopEvent } from '../../../shared/desktop-event-bus';
 import { reportSaveFailure } from '../../../lib/report-save-failure';
-import { useDocumentLifecycle } from '../../../shared/use-document-lifecycle';
+import { useDocumentLifecycle } from '../../../hooks/use-document-lifecycle';
 import {
   toUserMessage,
   withUserMessage,
@@ -8,23 +9,23 @@ import {
   userMessage,
 } from '@waypoint/user-messages';
 import { DraftSaveOwner } from '../../../lib/draft-save-owner';
-import { subscribeLimsRegistrationChanged } from '../../lims/public/events';
+import { subscribeLimsRegistrationChanged } from '../../lims/events';
 import { SavedMolecularStructures } from '../../compute/public/SavedMolecularStructures';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { inferCatalogFileKind } from '../../../shared/catalog-file-kind';
-import { isAbsolutePathLike } from '../../../shared/path-boundary';
+import { isAbsolutePathLike } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import type { FastaKindReadAuthority } from '../../../shared/fasta-kind';
 import { resolveNativeFastaSourceAuthority } from '../../../services/native-catalog-destination';
 import { FastaKindReadStatus } from '../../../components/FastaKindReadStatus';
 import { getCatalogEntityForFilePath } from '../../../db/workspace-catalog';
-import { queryLimsEntities } from '../../lims/public/operations';
-import { resolveAminoAcidSequence } from '../../lims/public/protein-sequence';
-import type { AminoAcidSequenceRef, LimsEntity, ProteinSequenceRef } from '../../../shared/lims';
+import { queryLimsEntities } from '../../lims/operations';
+import { resolveAminoAcidSequence } from '../../lims/protein-sequence';
+import type { AminoAcidSequenceRef, LimsEntity, ProteinSequenceRef } from '@waypoint/scientific-artifacts/shared/lims';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
-import { useDrawerState } from '../../sequence/public/hooks/useDrawerState';
-import { SequenceDrawer } from '../../sequence/public/components/SequenceDrawer';
-import { StructureDrawerContent } from '../../structure-drawer/public/components/StructureDrawerContent';
-import { buildStructureDrawerRequestFromProteinEntity } from '../../structure-drawer/public/api/build-structure-request';
+import { useDrawerState } from '../../sequence/hooks/useDrawerState';
+import { SequenceDrawer } from '../../sequence/components/SequenceDrawer';
+import { StructureDrawerContent } from '../../structure-drawer/components/StructureDrawerContent';
+import { buildStructureDrawerRequestFromProteinEntity } from '../../structure-drawer/api/build-structure-request';
 import { useStructureDrawerStore } from '../../structure-drawer/public';
 import { useToastStore } from '../../../stores/toast-store';
 import { ProteinResidueTrack, type ProteinResidueSelection } from './ProteinResidueTrack';
@@ -81,9 +82,17 @@ export function ProteinSequenceTab({
   const [editDraft, setEditDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const saveOwner = useMemo(() => new DraftSaveOwner(), [entityId]);
-  saveOwner.observeDraft(editDraft ?? '');
+  const draftRef = useRef<string | null>(null);
+  const replaceDraft = (next: string | null) => {
+    draftRef.current = next;
+    setEditDraft(next);
+  };
+  const edit = (next: string | null) => {
+    if (draftRef.current !== next) saveOwner.edited();
+    replaceDraft(next);
+  };
   useEffect(() => {
-    setEditDraft(null);
+    replaceDraft(null);
     setSaving(false);
     return () => saveOwner.retire();
   }, [saveOwner]);
@@ -301,7 +310,8 @@ export function ProteinSequenceTab({
 
   const handleSave = async (): Promise<boolean> => {
     if (state.status !== 'ready' || state.readOnly) return false;
-    if (editDraft === null || editDraft === state.bases) return true;
+    const captured = draftRef.current;
+    if (captured === null || captured === state.bases) return true;
     if (!state.expectedContentHash) return false;
     const operation = saveOwner.begin();
     if (!operation) return false;
@@ -309,15 +319,14 @@ export function ProteinSequenceTab({
     try {
       const saved = await saveProteinSequence({
         entity: state.entity,
-        bases: editDraft,
+        bases: captured,
         expectedContentHash: state.expectedContentHash,
         workspaceRoots,
       });
       const outcome = saveOwner.finish(operation);
       if (outcome === 'retired') return false;
       if (saved.status === 'missing-authority') {
-        setEditDraft(null);
-        onUnavailable();
+        if (outcome === 'saved') onUnavailable();
         return false;
       }
       setState({
@@ -331,7 +340,7 @@ export function ProteinSequenceTab({
         sourcePath: state.sourcePath,
       });
       if (outcome === 'saved') {
-        setEditDraft(null);
+        replaceDraft(null);
         useToastStore.getState().addToast(userMessage('notice.protein-sequence-saved'), {
           definition: 'protein-sequence-tab-protein-sequence-saved',
         });
@@ -352,15 +361,16 @@ export function ProteinSequenceTab({
   useDocumentLifecycle({
     target: { kind: 'tab', tabId: canvasTabId ?? entityId },
     tabId: canvasTabId,
+    readRevision: saveOwner.readRevision,
     isDirty: () =>
       state.status === 'ready' &&
       !state.readOnly &&
-      editDraft !== null &&
-      editDraft !== state.bases,
+      draftRef.current !== null &&
+      draftRef.current !== state.bases,
     save: handleSave,
     discard: () => {
       saveOwner.retire();
-      setEditDraft(null);
+      replaceDraft(null);
     },
   });
 
@@ -391,17 +401,13 @@ export function ProteinSequenceTab({
           {state.canOpenAsSequence ? (
             <button
               type="button"
-              className="rounded border border-border px-3 py-1.5 text-sm font-medium text-fg hover:bg-surface-hover"
+              className="rounded border border-border px-3 py-1.5 text-sm font-medium text-fg wp-interactive"
               onClick={() => {
-                window.dispatchEvent(
-                  new CustomEvent('waypoint:open-entity', {
-                    detail: {
+                emitDesktopEvent("waypoint:open-entity", {
                       entityId,
                       entityType: 'sequence',
                       label: state.entity.name,
-                    },
-                  })
-                );
+                    });
               }}
             >
               Open in sequence viewer
@@ -468,9 +474,9 @@ export function ProteinSequenceTab({
               <button
                 type="button"
                 data-testid="protein-edit-sequence"
-                onClick={() => setEditDraft(bases)}
+                onClick={() => replaceDraft(bases)}
                 disabled={editDraft !== null}
-                className="rounded border border-border px-2 py-1 text-xs font-medium text-fg-muted hover:bg-bg-muted hover:text-fg disabled:opacity-50"
+                className="rounded border border-border px-2 py-1 text-xs font-medium text-fg-muted wp-interactive disabled:opacity-50"
               >
                 Edit sequence
               </button>
@@ -481,7 +487,7 @@ export function ProteinSequenceTab({
                   type="button"
                   data-testid="protein-view-structure"
                   onClick={handleViewStructure}
-                  className="rounded border border-border px-2 py-1 text-xs font-medium text-fg-muted hover:bg-bg-muted hover:text-fg"
+                  className="rounded border border-border px-2 py-1 text-xs font-medium text-fg-muted wp-interactive "
                 >
                   View Structure
                 </button>
@@ -489,7 +495,7 @@ export function ProteinSequenceTab({
                   type="button"
                   data-testid="protein-predict-structure"
                   onClick={() => handlePredictStructure(null)}
-                  className="rounded border border-border px-2 py-1 text-xs font-medium text-fg-muted hover:bg-bg-muted hover:text-fg"
+                  className="rounded border border-border px-2 py-1 text-xs font-medium text-fg-muted wp-interactive "
                 >
                   Predict Structure
                 </button>
@@ -515,7 +521,7 @@ export function ProteinSequenceTab({
           <div className="space-y-3" data-testid="protein-sequence-editor">
             <textarea
               value={editDraft}
-              onChange={(event) => setEditDraft(event.target.value)}
+              onChange={(event) => edit(event.target.value)}
               aria-label="Amino-acid sequence"
               spellCheck={false}
               className="min-h-48 w-full resize-y rounded border border-border bg-bg p-3 font-mono text-sm uppercase tracking-wide text-fg focus:outline-none focus:ring-2 focus:ring-accent"
@@ -523,9 +529,9 @@ export function ProteinSequenceTab({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setEditDraft(null)}
+                onClick={() => edit(null)}
                 disabled={saving}
-                className="rounded border border-border px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-bg-muted disabled:opacity-50"
+                className="rounded border border-border px-3 py-1.5 text-xs font-medium text-fg-muted wp-interactive disabled:opacity-50"
               >
                 Cancel
               </button>

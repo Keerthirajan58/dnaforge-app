@@ -1,4 +1,6 @@
 export const USER_MESSAGES = {
+  'notice.file-change-saved-project-update-incomplete':
+    'The file change was saved, but the project update did not finish. Reopen the project to refresh it.',
   'project.relink.unbound-file-document':
     'This project has retained file recovery identities that cannot follow a folder move yet. The original project and recovery records have been kept.',
   'project.relink.scientific-document':
@@ -41,6 +43,8 @@ export const USER_MESSAGES = {
   'primer.nameRequired': 'Enter a name for this primer.',
   'primer.targetUnavailable':
     'Reopen the target sequence from its project before attaching this primer.',
+  'primer.firstSaveFolderChanged':
+    'Your first save reached the original folder. Choose that folder to save the newer edits to the same primer.',
   'primer.saveLocationInvalid':
     'Choose a save folder in this project and try again. Your primer draft is still here.',
   'primer.save.open-a-sequence-from-a-project-before-saving-a-primer':
@@ -215,6 +219,8 @@ export const USER_MESSAGES = {
   'attachments.changeFailed': 'We couldn’t update the attachments. Try again.',
   'genome.searchFailed': 'We couldn’t search this reference. Try again.',
   'file.defaultAppFailed': 'Could not change the default app. Try again.',
+  'file.previewImportFailed':
+    'Could not import the displayed file. Reopen the original if it has changed, then try again.',
   'file.previewFailed': 'Could not preview this file. Try again.',
   'document.referenceUnavailable': 'This project reference could not be opened. Try again.',
   'sequence.parseFailed': 'We couldn’t read this sequence. Check the file format and try again.',
@@ -457,6 +463,7 @@ export const USER_MESSAGES = {
   'assistant.needsLogin': 'Needs login',
   'assistant.installCli': 'Install CLI',
   'assistant.editorHost': 'Editor agent host',
+  'reference.sequenceChanged': 'The reference sequence has changed since this view was saved.',
   'reference.preparedOpenFailed': 'The reference was prepared but could not be opened.',
   'reference.assemblyInput': 'Paste an assembly link or a reference assembly accession.',
   'reference.dropInput': 'Drop one FASTA file, one NCBI Datasets ZIP, or one reference folder.',
@@ -715,11 +722,14 @@ export const USER_MESSAGES = {
   'import.label.non-dna-content': 'Not a DNA sequence',
   'import.label.lossless-conversion-blocked': 'Conversion would discard data',
   'import.label.source-too-large': 'File exceeds the import limit',
+  'import.label.automatic-split-required': 'Review before splitting',
   'import.label.record-name-conflict': 'Duplicate record names',
   'import.label.multipleRecords': 'Multiple sequences — use DNA import',
   'import.nothing': 'Nothing to import',
   'import.chooseDestination': 'Choose a destination',
   'import.selectAtLeastOneFile': 'Select at least one file',
+  'import.chatAttachFailed':
+    'Imported files were saved, but could not be attached to chat automatically.',
   'import.nothingImportable': 'Nothing importable',
   'import.alreadyImported':
     'These files are already imported. Choose Import anyway to add another copy.',
@@ -733,6 +743,8 @@ export const USER_MESSAGES = {
   'import.notDna': 'This source contains protein or RNA rather than DNA.',
   'import.losslessBlocked': 'This file cannot be converted without losing sequence data.',
   'import.tooLarge': 'This file exceeds the import limit. Export smaller sequence files.',
+  'import.automaticSplitRequired':
+    'Review this file before splitting its records into separate sequences.',
   'import.recordNames': 'The records have duplicate names. Give each record a distinct name.',
   'importResult.nothingImported': "Couldn't import these files",
   'import.multipleRecords':
@@ -1145,6 +1157,16 @@ export const USER_MESSAGES = {
   'primer.libraryFileRecoveryPending':
     'Some primer files still need recovery. Your original records and recovery progress are preserved. Retry to continue.',
   'primer.failed': 'We couldn’t complete this primer action. Check your inputs and try again.',
+  'primer.recoveryFileMissing':
+    'The saved primer file is missing. Restore it from project history or a backup.',
+  'primer.recoveryRestoreFailed':
+    'A saved primer copy could not be restored. Review the current project and try again.',
+  'primer.recoverySavedCopyAvailable':
+    'The primer file is missing. A verified saved copy is available to restore.',
+  'primer.recoveryFileOutside': 'The saved primer document is outside its recorded project.',
+  'primer.recoveryProjectUnavailable':
+    'The primer’s project folder is unavailable. Reconnect the project before recovery.',
+  'primer.recoveryReview': 'Review the saved primer files in the owning project.',
   'failure.could-not-load-this-binding-site': 'Could not load this binding site.',
   'failure.could-not-save-this-binding-site': 'Could not save this binding site.',
   'failure.open-this-sequence-in-its-project-to-edit-the-binding-site':
@@ -1454,8 +1476,6 @@ export const USER_MESSAGES = {
   'notice.could-not-open-that-quick-look-record': 'Could not open that Quick Look record.',
   'notice.save-or-cancel-the-unfinished-metadata-edits-before-switching-views':
     'Save or cancel the unfinished Metadata edits before switching views.',
-  'notice.save-or-cancel-the-unfinished-metadata-edits-in-its-drawer-before-clos':
-    'Save or cancel the unfinished Metadata edits in its drawer before closing this sequence.',
   'notice.update-entity-or-discard-the-unfinished-metadata-changes-before-editin':
     'Update entity or discard the unfinished Metadata changes before editing the assembly.',
   'notice.restore-was-already-published-its-git-delivery-could-not-be-verified-w':
@@ -1699,6 +1719,8 @@ export const USER_MESSAGES = {
     'Converted the file, but 1 of its 2 sequences could not be opened.',
   'notice.copied-translation-to-clipboard': 'Copied translation to clipboard.',
   'notice.view-saved': 'View saved.',
+  'notice.track-view-recovered-copy':
+    'The saved view had conflicting changes. Your edits were saved in a separate recovered copy.',
   'notice.the-view-was-saved-but-one-setting-needs-attention':
     'The view was saved, but one setting needs attention.',
   'notice.the-view-could-not-be-saved': 'The view could not be saved.',
@@ -2042,6 +2064,22 @@ export const USER_MESSAGES = {
   'dialog.recover-saved-history-and-drafts': 'Recover saved history and drafts',
   'dialog.recover': 'Recover',
   'dialog.enable-cloud-backup-to-share': 'Enable cloud backup to share?',
+  'dialog.enable-cloud-backup': 'Enable cloud backup?',
+  'dialog.enable-cloud-backup-action': 'Enable cloud backup',
+  'dialog.remove-cloud-copy': 'Remove cloud copy?',
+  'dialog.remove-cloud-copy-message':
+    'Remove the cloud copy for this project? Local files stay on this device, share links stop working, and cloud backup will pause.',
+  'dialog.remove-cloud-copy-action': 'Remove cloud copy',
+  'dialog.upload-local-version': 'Upload local version?',
+  'dialog.upload-local-changes-as-new-cloud-version':
+    'Upload local changes as the new cloud version?',
+  'dialog.upload-local-version-action': 'Upload local changes',
+  'dialog.discard-import-changes': 'Discard import changes?',
+  'dialog.discard-changes-to-this-import': 'Discard changes to this import?',
+  'dialog.discard-changes-to-this-import-plan': 'Discard changes to this import plan?',
+  'dialog.discard-changes': 'Discard changes',
+  'dialog.undo-import': 'Undo import?',
+  'dialog.undo-import-action': 'Undo import',
   'dialog.enable-continue': 'Enable & continue',
   'dialog.update-an-attached-primer': 'Update an attached primer?',
   'dialog.update-sequence': 'Update sequence',
@@ -2311,6 +2349,7 @@ export const USER_MESSAGES = {
 export type UserMessageKey = keyof typeof USER_MESSAGES;
 
 export const USER_MESSAGE_TEMPLATES = {
+  'project.entityMigrationSummary': '{count} project files need attention. {target}: {detail}',
   'alignment.selectMutationFrom': 'Select a mutation from {clone}.',
   'alignment.waitingForAlignment': 'Waiting for the alignment of {clone}.',
   'alignment.multiReadInput':
@@ -2555,6 +2594,8 @@ export const USER_MESSAGE_TEMPLATES = {
   'genome.queryLimit': 'Annotation queries are limited to {count} characters.',
   'sequence.enzymesMissing': 'Digest source enzymes are not in the enzyme catalog: {names}',
   'menu.openFailed': 'Could not open {name}. Try again.',
+  'document.externalPreviewUnsupported':
+    'No preview is available for “{name}”. Use File → Import Files to add it to a project.',
   'document.quickLookOpenFailed': 'Could not open “{name}”.',
   'document.quickLookOpenFailedBecause': 'Could not open “{name}”. {reason}',
   'assistant.attachmentLimit': 'You can attach at most {count} files to one turn.',
@@ -2759,6 +2800,8 @@ export const USER_MESSAGE_TEMPLATES = {
   'dialog.switch-to-value': 'Switch to {value0}?',
   'dialog.free-port-value': 'Free port {value0}?',
   'dialog.value-without-saving': '{value0} Without Saving',
+  'dialog.enable-cloud-backup-for-project': 'Enable cloud backup for this project?\n\n{value0}',
+  'dialog.undo-import-from-source': 'Undo import from {value0}?',
 } as const;
 
 declare const userMessageBrand: unique symbol;
@@ -2845,10 +2888,19 @@ export function userToolLabel(
   });
 }
 
-function hasInternalDiagnostic(value: string): boolean {
-  return /\b(?:VITE_|NEXT_PUBLIC_|DNAFORGE_|WAYPOINT_|SUPABASE_|DATABASE_URL|API_URL)[A-Z0-9_]*\b|\b(?:platform|electronAPI|lims|db)\.[\w$.]+|\b[A-Za-z_$][\w$]*\.[a-zA-Z_$][\w$]*\(|\b[A-Z]\w*(?:Error|Exception)\b|\bat \S+ \([^\n]+:\d+:\d+\)|[\r\n]/u.test(
-    value
-  );
+const KNOWN_USER_FILENAME =
+  /\b[\w.-]+\.(?:bigwig|bigbed|gb|gbk|gbff|genbank|fasta|fa|fna|faa|fastq|fq|bam|cram|gff|gff3|gtf|bed|bcf|vcf|pdb|cif|md|txt|json|csv|tsv|xlsx|xls|pdf|png|svg|zip|tar|gz|bgz|dna|xdna|sbd|ab1|scf|ntpx|ntx|ipynb)(?:\.(?:gz|bgz|bai|crai|csi|tbi|gzi|fai))?\b/giu;
+
+const INTERNAL_DIAGNOSTIC_LINE =
+  /\b(?:VITE_|NEXT_PUBLIC_|DNAFORGE_|WAYPOINT_|SUPABASE_|DATABASE_URL|API_URL)[A-Z0-9_]*\b|\b(?:platform|electronAPI|lims|db)\.[\w$.]+|\b[A-Za-z_$][\w$]*\.[a-zA-Z_$][\w$]*\(|\b[A-Z]\w*(?:Error|Exception)\b|\bat \S+ \([^\n]+:\d+:\d+\)/u;
+
+function hasInternalDiagnosticLine(line: string): boolean {
+  return INTERNAL_DIAGNOSTIC_LINE.test(line.replace(KNOWN_USER_FILENAME, 'document'));
+}
+
+function hasInternalDiagnostic(value: string, options?: { allowMultiline?: boolean }): boolean {
+  if (!options?.allowMultiline && /[\r\n]/u.test(value)) return true;
+  return value.split(/\r?\n/u).some(hasInternalDiagnosticLine);
 }
 
 export function userMessageValue(value: unknown): UserMessageValue {
@@ -2860,7 +2912,7 @@ export function userMessageValue(value: unknown): UserMessageValue {
         : '';
   return (
     (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) &&
-    !hasInternalDiagnostic(text) &&
+    !hasInternalDiagnostic(text, { allowMultiline: true }) &&
     !internalEntityId.test(text.trim())
       ? text
       : userMessage('document.untitled')
@@ -2876,12 +2928,20 @@ export function userMessageWithValues<K extends TemplateKey>(
   const message = template.replace(/\{([^}]+)\}/gu, (_match, name: keyof typeof values) =>
     userMessageValue(values[name])
   );
-  if (issuedTexts.size >= 2048) issuedTexts.delete(issuedTexts.values().next().value!);
-  issuedTexts.add(message);
+  recordIssuedText(message);
   return message as UserMessage;
 }
 
-// ES2020-compatible Object.hasOwn .
+function recordIssuedText(message: string): void {
+  if (issuedTexts.has(message)) {
+    issuedTexts.delete(message);
+  } else if (issuedTexts.size >= 2048) {
+    const oldest = issuedTexts.values().next().value;
+    if (oldest !== undefined) issuedTexts.delete(oldest);
+  }
+  issuedTexts.add(message);
+}
+
 function hasOwn(target: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(target, key);
 }
@@ -2889,8 +2949,6 @@ function hasOwn(target: object, key: PropertyKey): boolean {
 export class UserMessageError extends Error {
   readonly userMessageKey: UserMessageKey;
 
-  // ES2020-compatible : consumers compile with lib ES2020, so no
-  // ErrorOptions / two-arg Error. `cause` is defined like the native one.
   constructor(key: UserMessageKey, options?: { cause?: unknown }) {
     super(userMessage(key));
     if (options && 'cause' in options) {
@@ -2911,11 +2969,24 @@ export function toUserMessage(
   fallback: UserMessageKey = 'operation.failed'
 ): UserMessage {
   if (typeof failure === 'string') {
-    if (publicTexts.has(failure) || issuedTexts.has(failure)) return failure as UserMessage;
+    if (publicTexts.has(failure)) return failure as UserMessage;
+    if (issuedTexts.has(failure)) {
+      recordIssuedText(failure);
+      return failure as UserMessage;
+    }
   }
   try {
-    if (failure instanceof Error && 'userMessagePayload' in failure) {
-      return renderUserMessagePayload(failure.userMessagePayload as UserMessagePayload);
+    if (isUserMessagePayload(failure)) {
+      return renderUserMessagePayload(failure, fallback);
+    }
+    if (failure !== null && typeof failure === 'object' && 'userMessagePayload' in failure) {
+      const payload = (failure as { userMessagePayload: unknown }).userMessagePayload;
+      if (isUserMessagePayload(payload)) {
+        return renderUserMessagePayload(payload, fallback);
+      }
+      if (payload !== undefined) {
+        return userMessage(fallback);
+      }
     }
     if (failure !== null && typeof failure === 'object' && 'userMessageKey' in failure) {
       const key = (failure as { userMessageKey: unknown }).userMessageKey;
@@ -3045,20 +3116,22 @@ export function resolveUserMessage(
 export function userMessagePayloadFromError(failure: unknown): UserMessagePayload | null {
   try {
     if (!(failure instanceof Error)) return null;
+    if ('userMessagePayload' in failure && failure.userMessagePayload !== undefined) {
+      const payload = failure.userMessagePayload;
+      if (!isUserMessagePayload(payload)) return null;
+      if (isUserMessageKey(payload.key) && payload.values === undefined)
+        return userMessagePayload(payload.key);
+      if (!hasOwn(USER_MESSAGE_TEMPLATES, payload.key) || !payload.values) return null;
+      return {
+        key: payload.key,
+        values: Object.fromEntries(
+          Object.entries(payload.values).map(([key, value]) => [key, userMessageValue(value)])
+        ),
+      } as unknown as UserMessagePayload;
+    }
     if ('userMessageKey' in failure && isUserMessageKey(failure.userMessageKey))
       return userMessagePayload(failure.userMessageKey);
-    if (!('userMessagePayload' in failure)) return null;
-    const payload = failure.userMessagePayload;
-    if (!isUserMessagePayload(payload)) return null;
-    if (isUserMessageKey(payload.key) && payload.values === undefined)
-      return userMessagePayload(payload.key);
-    if (!hasOwn(USER_MESSAGE_TEMPLATES, payload.key) || !payload.values) return null;
-    return {
-      key: payload.key,
-      values: Object.fromEntries(
-        Object.entries(payload.values).map(([key, value]) => [key, userMessageValue(value)])
-      ),
-    } as unknown as UserMessagePayload;
+    return null;
   } catch {
     return null;
   }
@@ -3077,10 +3150,13 @@ export function withUserMessage<T extends Error>(
   failure: T,
   message: UserMessageKey | UserMessagePayload
 ): T {
-  Object.defineProperty(
-    failure,
-    typeof message === 'string' ? 'userMessageKey' : 'userMessagePayload',
-    { value: message, configurable: true }
-  );
+  const activeProp = typeof message === 'string' ? 'userMessageKey' : 'userMessagePayload';
+  const competingProp = activeProp === 'userMessageKey' ? 'userMessagePayload' : 'userMessageKey';
+  if (competingProp in failure) {
+    if (!Reflect.deleteProperty(failure, competingProp)) {
+      Object.defineProperty(failure, competingProp, { value: undefined, configurable: true });
+    }
+  }
+  Object.defineProperty(failure, activeProp, { value: message, configurable: true });
   return failure;
 }

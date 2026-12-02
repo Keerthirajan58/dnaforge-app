@@ -5,14 +5,13 @@ import {
   userMessage,
 } from '@waypoint/user-messages';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Button } from '../../../shared/components/Button';
 import { ConnectComputeProviderChip } from '../../compute';
 import {
   ChatComposerNestedOptionsMenu,
   type ChatComposerMenuAction,
   ChatComposerPicker,
   DirectApiModelTextInput,
-  CHAT_COMPOSER_PICKER_CLASS,
-  CHAT_MODEL_INPUT_CLASS,
   TURN_PROVIDER_LABELS,
   TURN_TRANSPORT_LABELS,
 } from '../../../components/chat/composer-controls';
@@ -328,64 +327,6 @@ export function useChatRouteControls({
   );
 
   useEffect(() => {
-    if (!agentDetection || !cliModelSettings) return;
-    if (hostedBrowserRuntime) return;
-    const transports: AgentTransport[] = ['codex-sdk', 'claude-agent-sdk', 'grok-acp'];
-    for (const transport of transports) {
-      const settings = cliModelSettings[transport] ?? {
-        model: null,
-        reasoningEffort: null,
-        serviceTier: null,
-        personality: null,
-      };
-      const models = getDetectedCliModels(agentDetection, transport);
-      const selectedModel = settings.model ?? getDetectedCliDefaultModel(agentDetection, transport);
-      const normalized = normalizeCliReasoningEffortForModel(
-        settings.reasoningEffort,
-        selectedModel,
-        models,
-        DEFAULT_CLI_REASONING_EFFORTS[transport],
-        transport
-      );
-      if (normalized !== settings.reasoningEffort) {
-        void setCliReasoningEffort(transport, normalized).catch((error) => {
-          console.error('[useChatRouteControls] Failed to normalize CLI reasoning effort:', error);
-        });
-      }
-      if (models.length > 0) {
-        const normalizedTier = normalizeCliServiceTierForModel(
-          settings.serviceTier,
-          selectedModel,
-          models
-        );
-        if (normalizedTier !== settings.serviceTier) {
-          void setCliServiceTier(transport, normalizedTier).catch((error) => {
-            console.error('[useChatRouteControls] Failed to normalize CLI service tier:', error);
-          });
-        }
-        const normalizedPersonality = normalizeCliPersonalityForModel(
-          settings.personality,
-          transport,
-          selectedModel,
-          models
-        );
-        if (normalizedPersonality !== settings.personality) {
-          void setCliPersonality(transport, normalizedPersonality).catch((error) => {
-            console.error('[useChatRouteControls] Failed to normalize CLI personality:', error);
-          });
-        }
-      }
-    }
-  }, [
-    agentDetection,
-    cliModelSettings,
-    hostedBrowserRuntime,
-    setCliPersonality,
-    setCliReasoningEffort,
-    setCliServiceTier,
-  ]);
-
-  useEffect(() => {
     if (!isOpen || activeAssistantRoute?.kind !== 'provider') return;
     if (providerStatuses[activeAssistantRoute.provider]?.isConfigured) return;
     const refreshKey = activeAssistantRoute.provider;
@@ -398,12 +339,15 @@ export function useChatRouteControls({
 
   useEffect(() => {
     if (!isOpen || hostedBrowserRuntime) return;
-    void refreshAgentDetection?.();
+    void refreshAgentDetection?.(undefined, { useCache: true });
   }, [hostedBrowserRuntime, isOpen, refreshAgentDetection]);
 
   useEffect(() => {
     if (!authHydrated && hasDesktopAuthBridge()) return;
-    void refreshHostedRouteReadiness?.();
+    void refreshHostedRouteReadiness?.({
+      useCache: true,
+      authKey: `${String(authHydrated)}:${authStatus}`,
+    });
   }, [authHydrated, authStatus, isOpen, refreshHostedRouteReadiness]);
 
   const renderAssistantRouteSelector = () => {
@@ -425,8 +369,6 @@ export function useChatRouteControls({
         buttonTestId="model-selector-button"
         menuTestId="chat-assistant-route-menu"
         optionTestIdPrefix="chat-assistant-route-option"
-        buttonClassName={`${CHAT_COMPOSER_PICKER_CLASS} max-w-[14rem]`}
-        menuClassName="w-72 sm:w-80"
       />
     );
   };
@@ -448,29 +390,29 @@ export function useChatRouteControls({
 
     if (!configured) {
       return (
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="xs"
           disabled
-          className={CHAT_COMPOSER_PICKER_CLASS}
           title={`${providerLabel} needs an API key before model selection is available`}
           data-testid="chat-model-version-disabled"
         >
           Model needs key
-        </button>
+        </Button>
       );
     }
 
     if (fetchStatus === 'loading') {
       return (
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="xs"
           disabled
-          className={CHAT_COMPOSER_PICKER_CLASS}
           title={`Loading ${providerLabel} models`}
           data-testid="chat-model-version-loading"
         >
           Loading models
-        </button>
+        </Button>
       );
     }
 
@@ -482,7 +424,7 @@ export function useChatRouteControls({
           ariaLabel={`${providerLabel} model`}
           title={`${providerLabel} model: ${currentModel}`}
           testId="chat-model-version-select"
-          className="max-w-[14rem]"
+          width="standard"
           options={modelOptions.map((modelOption) => ({
             value: modelOption,
             label: modelOption,
@@ -531,7 +473,7 @@ export function useChatRouteControls({
     if (modelCatalogFailed) {
       return (
         <div
-          className="flex min-w-0 items-center gap-1"
+          className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
           data-testid="chat-cli-model-controls"
           title={
             modelCatalog?.error != null
@@ -541,9 +483,10 @@ export function useChatRouteControls({
                 })
           }
         >
-          <button
-            type="button"
-            className={`${CHAT_COMPOSER_PICKER_CLASS} text-danger`}
+          <Button
+            variant="ghost"
+            size="xs"
+            className="text-danger"
             aria-label={`Retry ${TURN_TRANSPORT_LABELS[transport]} model discovery`}
             data-testid="chat-cli-model-discovery-error"
             onClick={() => {
@@ -553,7 +496,7 @@ export function useChatRouteControls({
             }}
           >
             Models unavailable · Retry
-          </button>
+          </Button>
           {beforeOptionsMenu}
           <ChatComposerNestedOptionsMenu
             ariaLabel={`More ${TURN_TRANSPORT_LABELS[transport]} options`}
@@ -589,86 +532,88 @@ export function useChatRouteControls({
 
     return (
       <div
-        className="flex min-w-0 items-center gap-1"
+        className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
         data-testid="chat-cli-model-controls"
         title={`${TURN_TRANSPORT_LABELS[transport]} model and effort controls`}
       >
-        <CliModelPicker
-          transport={transport}
-          model={settings.model}
-          onModelChange={selectCliModel}
-          onRefreshModels={async () => {
-            await refreshAgentDetection();
-          }}
-          selectTestId="chat-cli-model-select"
-          customInputTestId="chat-cli-model-custom-input"
-          selectClassName={`${CHAT_COMPOSER_PICKER_CLASS} max-w-[14rem]`}
-          customInputClassName={`${CHAT_MODEL_INPUT_CLASS} w-44`}
-          defaultModel={defaultModel}
-          codexAuthMode={
-            transport === 'codex-sdk' ? (agentDetection?.codex.authMode ?? null) : undefined
-          }
-          availableModels={runtimeModels}
-          customInputPlacement="replace-select"
-          ariaLabel={`${TURN_TRANSPORT_LABELS[transport]} model`}
-        />
-        {selectedEffort && effortOptions.length > 0 && (
-          <ChatComposerPicker
-            value={selectedEffort}
-            onChange={(nextEffort) => {
-              selectCliReasoningEffort(transport, nextEffort as AgentCliModelReasoningEffort);
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+          <CliModelPicker
+            transport={transport}
+            model={settings.model}
+            onModelChange={selectCliModel}
+            onRefreshModels={async () => {
+              await refreshAgentDetection();
             }}
-            ariaLabel={`${TURN_TRANSPORT_LABELS[transport]} reasoning effort`}
-            title={`${TURN_TRANSPORT_LABELS[transport]} reasoning effort: ${selectedEffort}`}
-            testId="chat-cli-effort-select"
-            className="max-w-[9rem]"
-            options={effortOptions.map((option) => ({
-              value: option.value,
-              label: option.label,
-            }))}
+            selectTestId="chat-cli-model-select"
+            customInputTestId="chat-cli-model-custom-input"
+            defaultModel={defaultModel}
+            codexAuthMode={
+              transport === 'codex-sdk' ? (agentDetection?.codex.authMode ?? null) : undefined
+            }
+            availableModels={runtimeModels}
+            customInputPlacement="replace-select"
+            ariaLabel={`${TURN_TRANSPORT_LABELS[transport]} model`}
           />
-        )}
-        {beforeOptionsMenu}
-        <ChatComposerNestedOptionsMenu
-          ariaLabel={`More ${TURN_TRANSPORT_LABELS[transport]} model options`}
-          testId="chat-cli-secondary-options"
-          actions={menuActions}
-          groups={[
-            ...(serviceTierOptions.length > 0
-              ? [
-                  {
-                    id: 'speed',
-                    label: 'Speed',
-                    value: selectedServiceTier ?? '',
-                    options: serviceTierOptions.map((option) => ({
-                      value: option.value,
-                      label: option.label,
-                      ...(option.description ? { title: option.description } : {}),
-                    })),
-                    onChange: (nextTier: string) =>
-                      selectCliServiceTier(transport, nextTier || null),
-                    optionTestId: 'chat-cli-service-tier-select',
-                  },
-                ]
-              : []),
-            ...(personalityOptions.length > 0
-              ? [
-                  {
-                    id: 'style',
-                    label: 'Style',
-                    value: selectedPersonality ?? '',
-                    options: personalityOptions.map((option) => ({
-                      value: option.value,
-                      label: option.label,
-                    })),
-                    onChange: (nextPersonality: string) =>
-                      selectCliPersonality(transport, nextPersonality),
-                    optionTestId: 'chat-cli-personality-select',
-                  },
-                ]
-              : []),
-          ]}
-        />
+          {selectedEffort && effortOptions.length > 0 && (
+            <ChatComposerPicker
+              value={selectedEffort}
+              onChange={(nextEffort) => {
+                selectCliReasoningEffort(transport, nextEffort as AgentCliModelReasoningEffort);
+              }}
+              ariaLabel={`${TURN_TRANSPORT_LABELS[transport]} reasoning effort`}
+              title={`${TURN_TRANSPORT_LABELS[transport]} reasoning effort: ${selectedEffort}`}
+              testId="chat-cli-effort-select"
+              width="compact"
+              options={effortOptions.map((option) => ({
+                value: option.value,
+                label: option.label,
+              }))}
+            />
+          )}
+        </div>
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+          {beforeOptionsMenu}
+          <ChatComposerNestedOptionsMenu
+            ariaLabel={`More ${TURN_TRANSPORT_LABELS[transport]} model options`}
+            testId="chat-cli-secondary-options"
+            actions={menuActions}
+            groups={[
+              ...(serviceTierOptions.length > 0
+                ? [
+                    {
+                      id: 'speed',
+                      label: 'Speed',
+                      value: selectedServiceTier ?? '',
+                      options: serviceTierOptions.map((option) => ({
+                        value: option.value,
+                        label: option.label,
+                        ...(option.description ? { title: option.description } : {}),
+                      })),
+                      onChange: (nextTier: string) =>
+                        selectCliServiceTier(transport, nextTier || null),
+                      optionTestId: 'chat-cli-service-tier-select',
+                    },
+                  ]
+                : []),
+              ...(personalityOptions.length > 0
+                ? [
+                    {
+                      id: 'style',
+                      label: 'Style',
+                      value: selectedPersonality ?? '',
+                      options: personalityOptions.map((option) => ({
+                        value: option.value,
+                        label: option.label,
+                      })),
+                      onChange: (nextPersonality: string) =>
+                        selectCliPersonality(transport, nextPersonality),
+                      optionTestId: 'chat-cli-personality-select',
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        </div>
       </div>
     );
   };
@@ -680,7 +625,10 @@ export function useChatRouteControls({
     if (!activeAssistantRoute) return null;
     if (activeAssistantRoute.kind === 'provider') {
       return (
-        <div className="flex min-w-0 items-center" data-testid="chat-model-controls">
+        <div
+          className="flex min-w-0 max-w-full flex-wrap items-center"
+          data-testid="chat-model-controls"
+        >
           {renderDirectApiModelControl(activeAssistantRoute.provider)}
           {beforeOptionsMenu}
         </div>
@@ -712,7 +660,7 @@ export function useChatRouteControls({
     const cliAuthFailed = !!cliAuthResult && !cliAuthResult.ok;
 
     return (
-      <div className="flex min-w-0 items-center gap-1">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
         <button
           type="button"
           onClick={openActiveRouteConfiguration}

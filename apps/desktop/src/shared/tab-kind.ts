@@ -82,14 +82,17 @@ export type EditableTabType = {
 export const TAB_DOCUMENT_OWNER_MODULES = {
   sequence: [
     'features/sequence/components/SequenceTab.tsx',
-    'features/sequence/components/TrackViewActions.tsx',
+    'features/sequence/track-view-session.ts',
     'features/design/components/useEmbeddedAssemblyWorkingCopyOwner.ts',
   ],
   text: ['components/TextViewerTab.tsx'],
   'scientific-document': ['features/scientific-document/ScientificDocumentTab.tsx'],
   record: ['features/lims/components/EntityRecordTab.tsx'],
   page: ['features/page/hooks/useNotebookCloseRequests.ts'],
-  table: ['components/TabularFileViewerTab.tsx'],
+  table: [
+    'components/TabularFileViewerTab.tsx',
+    'features/page/embeds/table/components/TablePanel.tsx',
+  ],
   design: ['features/design/components/useDesignSaveOwner.ts'],
   primer: [
     'features/primers/components/PrimerCreationTab.tsx',

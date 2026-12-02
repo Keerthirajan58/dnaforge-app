@@ -1,14 +1,14 @@
-import { presentDocument } from '../canvas/public/present-document';
+import { presentDocument } from '../canvas/present-document';
 import {
   cancelledDocumentOpen,
   type DocumentOpenResult,
-} from '../canvas/public/document-presentation';
+} from '../canvas/document-presentation';
 import { registerPendingReadableContent } from '../../lib/readable-content-telemetry';
 import type {
   OpenDocumentRequest,
   OpenFileDocumentRequest,
-} from '../document-opening/public/types';
-import { normalizePathForBoundary } from '../../shared/path-boundary';
+} from '../document-opening/types';
+import { normalizePathForBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import { registryRepresentationForEntity } from '../../shared/registry-entity-opening';
 import { ENTITY_ARTIFACT_CURRENT_SCHEMA } from './entity-artifact';
 import { getLimsRegistryPreview } from './operations';
@@ -22,7 +22,12 @@ export async function openSavedEntityRecord(
   const loaded = await loadSavedEntityRecord(entityId, request.signal);
   if (request.signal?.aborted) return cancelledDocumentOpen();
   const result = presentDocument(
-    { type: 'record', entityId: loaded.artifact.id, label: loaded.artifact.name },
+    {
+      type: 'record',
+      entityId: loaded.artifact.id,
+      entityKind: loaded.artifact.kind,
+      label: loaded.artifact.name,
+    },
     request.placement
   );
   if (result.status === 'presented') {
@@ -51,7 +56,12 @@ export async function openEntityArtifact(
       }
       if (request.signal?.aborted) return cancelledDocumentOpen();
       const result = presentDocument(
-        { type: 'record', entityId: artifact.id, label: artifact.name },
+        {
+          type: 'record',
+          entityId: artifact.id,
+          entityKind: artifact.kind,
+          label: artifact.name,
+        },
         request.placement
       );
       if (result.status === 'presented')

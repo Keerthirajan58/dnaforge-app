@@ -1,3 +1,4 @@
+import { WorkPanel } from '../work/public/work';
 import { toUserMessage } from '@waypoint/user-messages';
 import {
   formatLimsRelationshipType,
@@ -5,10 +6,10 @@ import {
   type LimsRegistrySummary,
   type LimsEntityHistoryEntry,
   type LimsPendingRef,
-} from '../../shared/lims';
-import type { ExternalProviderSourceRequest } from '../../shared/benchling-migration-raw-source';
-import { isExactProviderStableId } from '../../shared/provider-object-reference';
-import { sourceFieldIsUnconnected } from '../lims/public/unconnected-registry';
+} from '@waypoint/scientific-artifacts/shared/lims';
+import type { ExternalProviderSourceRequest } from '@waypoint/scientific-artifacts/shared/benchling-migration-raw-source';
+import { isExactProviderStableId } from '@waypoint/scientific-artifacts/shared/provider-object-reference';
+import { sourceFieldIsUnconnected } from '../lims/unconnected-registry';
 import {
   RegistryFailedTag,
   RegistryHistoryTimeline,
@@ -16,8 +17,8 @@ import {
   RegistryClassificationReview,
   RegistryGenomeEvidence,
 } from '../lims/public/details-presenters';
-import { primerBindingToViewState } from '../sequence/public/primer-binding-viewstate';
-import type { TabViewState } from '../canvas/public/types';
+import { primerBindingToViewState } from '../sequence/primer-binding-viewstate';
+import type { TabViewState } from '../canvas/types';
 
 function focusFromLinkPayload(payload: Record<string, unknown>): TabViewState | undefined {
   const start = payload?.bindingStart;
@@ -103,6 +104,17 @@ export function EntityDetailsRelated({
     !fileAuthoritativeTrackView && (Boolean(originalSourceRequest) || canMutateLifecycle);
   return (
     <>
+      {registryPreview.entity.workspaceId != null && (
+        <div className="py-3">
+          <WorkPanel
+            key={registryPreview.entity.id}
+            mode="record"
+            workspaceId={registryPreview.entity.workspaceId}
+            subjectId={registryPreview.entity.id}
+            subjectName={registryPreview.entity.name}
+          />
+        </div>
+      )}
       {showActionBar ? (
         <div
           data-testid={`${actionId}-actions`}
@@ -113,7 +125,7 @@ export function EntityDetailsRelated({
               <button
                 type="button"
                 data-testid="lims-registry-view-original-source"
-                className="h-7 rounded border border-border px-2.5 text-xs font-medium text-fg hover:bg-bg-subtle"
+                className="h-7 rounded border border-border px-2.5 text-xs font-medium text-fg wp-interactive"
                 onClick={() =>
                   onViewOriginalSource({
                     request: originalSourceRequest,
@@ -138,7 +150,7 @@ export function EntityDetailsRelated({
                       ? toUserMessage(registryActionDisabledReason, 'operation.failed')
                       : undefined
                   }
-                  className="h-7 rounded border border-border px-2.5 text-xs font-medium text-fg hover:bg-bg-subtle disabled:opacity-50"
+                  className="h-7 rounded border border-border px-2.5 text-xs font-medium text-fg wp-interactive disabled:opacity-50"
                   onClick={() => void handleRestoreEntity(registryPreview.summary)}
                 >
                   Restore
@@ -156,7 +168,7 @@ export function EntityDetailsRelated({
                         ? toUserMessage(registryActionDisabledReason, 'operation.failed')
                         : undefined
                     }
-                    className="h-7 rounded border border-border px-2.5 text-xs font-medium text-fg hover:bg-bg-subtle disabled:opacity-50"
+                    className="h-7 rounded border border-border px-2.5 text-xs font-medium text-fg wp-interactive disabled:opacity-50"
                     onClick={() => void handleRevertEntity(registryPreview.summary)}
                   >
                     Undo last change
@@ -283,7 +295,7 @@ export function EntityDetailsRelated({
                       type="button"
                       disabled={pendingActionBusy}
                       data-testid="pending-ref-dismiss"
-                      className="rounded px-2 py-0.5 text-xs text-fg-muted hover:text-fg disabled:opacity-50"
+                      className="rounded px-2 py-0.5 text-xs text-fg-muted wp-interactive disabled:opacity-50"
                       onClick={() => onDismissPendingRef?.(ref)}
                     >
                       Dismiss
@@ -324,7 +336,7 @@ export function EntityDetailsRelated({
                         type="button"
                         disabled={pendingActionBusy}
                         data-testid="pending-ref-dismiss"
-                        className="rounded px-2 py-0.5 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50"
+                        className="rounded px-2 py-0.5 text-[11px] text-fg-muted wp-interactive disabled:opacity-50"
                         onClick={() => onDismissPendingRef?.(ref)}
                       >
                         Dismiss

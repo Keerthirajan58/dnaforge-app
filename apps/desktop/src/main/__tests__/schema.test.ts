@@ -318,6 +318,14 @@ describe('ensureSchema', () => {
 
     ensureSchema(db, ':memory:');
 
+    expect(
+      db
+        .prepare('SELECT reason FROM notebook_saved_reference_retention WHERE reference_id=?')
+        .get('v18-ref')
+    ).toEqual({ reason: 'legacy-unknown' });
+    expect(() => db.prepare('DELETE FROM entity_references WHERE id=?').run('v18-ref')).toThrow(
+      /must be retained/
+    );
     expect(getColumnNames(db, 'entity_references')).toContain('workspace_scope');
     expect(getColumnNames(db, 'entity_references')).toContain('workspace_root_path');
     expect(
@@ -415,6 +423,16 @@ describe('ensureSchema', () => {
     const version = db.pragma('user_version', { simple: true }) as number;
     expect(version).toBe(CURRENT_SCHEMA_VERSION);
     expect(getTableNames(db)).toContain('settings');
+  });
+
+  it('skips write DDL on subsequent boots when the current-version schema is healthy', () => {
+    ensureSchema(db, ':memory:');
+    db.pragma('query_only = ON');
+    try {
+      expect(() => ensureSchema(db, ':memory:')).not.toThrow();
+    } finally {
+      db.pragma('query_only = OFF');
+    }
   });
 
   it('repairs the provider conversation handle onto an already-current database', () => {

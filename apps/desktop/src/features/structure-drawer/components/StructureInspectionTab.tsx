@@ -1,3 +1,4 @@
+import { MenuNativeSelect } from '@waypoint/ui-components';
 import { toUserMessage, userToolLabel } from '@waypoint/user-messages';
 import { loadCatalogStructure } from '../../compute/public/molecular-catalog';
 import { canonicalEncodedMolecule } from '../../../shared/encoded-molecule';
@@ -8,18 +9,19 @@ import {
   AlleleProteinAwaitingStructure,
 } from './InspectionProteinProducts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { useCanvasStore } from '../../canvas/public/store';
+import { useCanvasStore } from '../../canvas/store';
 import { useStore } from 'zustand';
-import { useSidecarStatus } from '../../../hooks/use-sidecar-status';
+import { Button } from '../../../components/ui';
+import { useLocalComputeRecovery } from '../../../hooks/use-sidecar-status';
 import { inspectionProteinKey, type StructureInspection } from '../structure-inspection';
-import type { Structure3dAttrs } from '../../page/public/embeds/structure3d/types';
+import type { Structure3dAttrs } from '../../page/embeds/structure3d/types';
 import {
   getStructureInspectionSession,
   isPinnedInspectionViewLoaded,
 } from '../state/structure-inspection-sessions';
 import { candidateRowsForResolved } from '../api/candidates';
 import { focusInspectionSelection, loadInspectionDocument } from '../inspection-scene';
-import type { MolecularView } from '../../page/public/embeds/structure3d/molecularView';
+import type { MolecularView } from '../../page/embeds/structure3d/utils/molecularView';
 import { loadInspectionComparison, type InspectionScene } from '../inspection-comparison';
 import { InspectionMeasurements } from './InspectionMeasurements';
 import { InspectionExport } from './InspectionExport';
@@ -27,13 +29,14 @@ import { applyInspectionMeasurement } from '../apply-inspection-measurement';
 import { StructureDrawerContent } from './StructureDrawerContent';
 import { loadInspectionPrediction, reuseInspectionPrediction } from '../inspection-prediction';
 import { ProteinPredictions } from '../../compute/public/ProteinPredictions';
-import { coordinateDigest } from '../../page/public/embeds/structure3d/molecularView';
+import { coordinateDigest } from '../../page/embeds/structure3d/utils/molecularView';
 import {
   getWorkspaceResidueSelectionsStore,
   getWorkspaceResidueSelectionsStoreVersion,
   subscribeWorkspaceResidueSelectionsStores,
 } from '../state/selected-codon-registry';
 import { textCoordinates } from '../../../shared/binary-coordinates';
+import { useStructureRendererHostId } from '../../page/embeds/structure3d/agentStructureRenderers';
 
 export function StructureInspectionTab({
   inspection,
@@ -45,6 +48,7 @@ export function StructureInspectionTab({
   panelId: string;
 }) {
   const proteinKey = inspectionProteinKey(inspection.request);
+  const rendererHostId = useStructureRendererHostId(`pane:${panelId}`) ?? `pane:${panelId}`;
   const store = useMemo(
     () => getStructureInspectionSession(tabId, proteinKey),
     [tabId, proteinKey]
@@ -55,7 +59,13 @@ export function StructureInspectionTab({
     inspection.viewSettings?.structureViewId
   );
   const nativeReady = useStore(store, (state) => state.status === 'ready');
-  const sidecarStatus = useSidecarStatus();
+  const {
+    status: sidecarStatus,
+    view: computeView,
+    restarting: computeRestarting,
+    restartFailed: computeRestartFailed,
+    restart: restartCompute,
+  } = useLocalComputeRecovery('starting');
   const savedViewCandidateId = inspection.savedViewReferenceId ? inspection.candidateId : undefined;
   const latestAttrs = useRef<Structure3dAttrs | null>(null);
   const [savedScene, setSavedScene] = useState<{
@@ -365,14 +375,22 @@ export function StructureInspectionTab({
 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inspection.request, selectionStoresVersion, panelId, tabId]);
+  const ownedView = useCallback(() => {
+    const saved = useCanvasStore
+      .getState()
+      .panels[panelId]?.tabs.find((tab) => tab.id === tabId)?.structureInspection;
+    if (!saved) return null;
+    if (saved.request === inspection.request) return { saved, view: saved, retained: false };
+    const retained = saved.retainedProteinViews?.[proteinKey];
+    return retained?.request === inspection.request
+      ? { saved, view: retained, retained: true }
+      : null;
+  }, [panelId, tabId, inspection.request, proteinKey]);
   const saveViewSettings = useCallback(
     (candidateId: string | undefined, attrs: Structure3dAttrs) => {
-      const canvas = useCanvasStore.getState();
-      const saved = canvas.panels[panelId]?.tabs.find(
-        (tab) => tab.id === tabId
-      )?.structureInspection;
-      if (!saved || saved.request !== inspection.request || saved.candidateId !== candidateId)
-        return;
+      const owned = ownedView();
+      if (!owned || owned.view.candidateId !== candidateId) return;
+      const { saved, view } = owned;
       latestAttrs.current = attrs;
       const viewSettings = {
         candidateId,
@@ -385,30 +403,33 @@ export function StructureInspectionTab({
         molecularData: attrs.molecularData,
       };
       if (
-        JSON.stringify(saved.viewSettings) === JSON.stringify(viewSettings) &&
-        JSON.stringify(saved.measurements) ===
-          JSON.stringify(attrs.measurements ?? saved.measurements) &&
-        saved.activeMeasurementId === attrs.activeMeasurementId
+        JSON.stringify(view.viewSettings) === JSON.stringify(viewSettings) &&
+        JSON.stringify(view.measurements) ===
+          JSON.stringify(attrs.measurements ?? view.measurements) &&
+        view.activeMeasurementId === attrs.activeMeasurementId
       )
         return;
-      canvas.updateTab(panelId, tabId, {
-        structureInspection: {
-          ...saved,
-          viewSettings,
-          measurements: attrs.measurements ?? saved.measurements,
-          activeMeasurementId: attrs.activeMeasurementId,
-        },
+      const nextView = {
+        ...view,
+        viewSettings,
+        measurements: attrs.measurements ?? view.measurements,
+        activeMeasurementId: attrs.activeMeasurementId,
+      };
+      useCanvasStore.getState().updateTab(panelId, tabId, {
+        structureInspection: owned.retained
+          ? {
+              ...saved,
+              retainedProteinViews: { ...saved.retainedProteinViews, [proteinKey]: nextView },
+            }
+          : { ...saved, ...nextView },
       });
     },
-    [panelId, tabId, inspection.request, proteinKey]
+    [panelId, tabId, proteinKey, ownedView]
   );
   const markNativeViewerReady = useCallback(
     (candidateId: string | undefined, attrs: Structure3dAttrs) => {
-      const saved = useCanvasStore
-        .getState()
-        .panels[panelId]?.tabs.find((tab) => tab.id === tabId)?.structureInspection;
-      if (!saved || saved.request !== inspection.request || saved.candidateId !== candidateId)
-        return;
+      const owned = ownedView();
+      if (!owned || owned.view.candidateId !== candidateId) return;
       saveViewSettings(candidateId, attrs);
       const nextBinding = { proteinKey, candidateId, hasScene: !!attrs.molViewSpec };
       setLoadedBinding((previous) =>
@@ -419,7 +440,7 @@ export function StructureInspectionTab({
           : nextBinding
       );
     },
-    [panelId, tabId, inspection.request, proteinKey, saveViewSettings]
+    [proteinKey, saveViewSettings, ownedView]
   );
   useEffect(() => {
     const intent = inspection.focusSelectionId;
@@ -432,7 +453,7 @@ export function StructureInspectionTab({
     const isCurrent = () =>
       !cancelled && current()?.mutationCamera !== 'keep' && current()?.focusSelectionId === intent;
     const selected = current()?.selections ?? [];
-    void focusInspectionSelection(attrs, panelId, selected, isCurrent)
+    void focusInspectionSelection(attrs, rendererHostId, selected, isCurrent)
       .then(() => {
         const latest = current();
         if (isCurrent() && latest)
@@ -446,7 +467,14 @@ export function StructureInspectionTab({
     return () => {
       cancelled = true;
     };
-  }, [inspection.focusSelectionId, inspection.mutationCamera, canEditView, panelId, tabId]);
+  }, [
+    inspection.focusSelectionId,
+    inspection.mutationCamera,
+    canEditView,
+    panelId,
+    tabId,
+    rendererHostId,
+  ]);
 
   const restoringScene =
     !!inspection.savedViewReferenceId &&
@@ -481,8 +509,34 @@ export function StructureInspectionTab({
         !inspection.prediction &&
         !inspection.catalogSource &&
         !inspection.comparison && (
-          <div role="status" className="border-b border-border px-3 py-2 text-sm text-fg-muted">
-            Waiting for the analysis engine to restore this protein view…
+          <div
+            role={
+              computeView.phase === 'offline' || computeView.phase === 'stopped'
+                ? 'alert'
+                : 'status'
+            }
+            className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 text-sm text-fg-muted"
+          >
+            {computeView.phase === 'offline' ? (
+              <>
+                <span>
+                  {computeRestartFailed
+                    ? 'Could not restart local compute tools.'
+                    : 'Local compute tools are offline.'}
+                </span>
+                <Button
+                  variant="compact-secondary"
+                  onClick={() => void restartCompute()}
+                  disabled={computeRestarting}
+                >
+                  {computeRestarting ? 'Restarting…' : 'Retry'}
+                </Button>
+              </>
+            ) : computeView.phase === 'stopped' ? (
+              'Local compute tools stopped. Relaunch DNAForge to load this protein view.'
+            ) : (
+              'Starting local compute tools to load this protein view…'
+            )}
           </div>
         )}
       {inspection.message && (
@@ -501,7 +555,7 @@ export function StructureInspectionTab({
             throw new Error('Wait for the structure to finish loading.');
           setApplyingMeasurement(true);
           try {
-            const { handleMolData } = await import('../../agent-bridge/public/structure-tools');
+            const { handleMolData } = await import('../../agent-bridge/structure-tools/index');
             const result = await handleMolData({ operation: 'apply', structureViewId, layer });
             if (!result.ok) throw new Error(result.error);
             if (!('unresolved' in result))
@@ -525,29 +579,31 @@ export function StructureInspectionTab({
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-1 text-xs">
         <label className="flex items-center gap-1.5">
           Camera
-          <select
-            aria-label="Mutation camera"
-            className="rounded border border-border bg-transparent px-2 py-1"
-            value={inspection.mutationCamera ?? 'follow'}
-            onChange={(event) => {
-              const mutationCamera = event.target.value === 'keep' ? 'keep' : 'follow';
-              const canvas = useCanvasStore.getState();
-              const current = canvas.panels[panelId]?.tabs.find(
-                (tab) => tab.id === tabId
-              )?.structureInspection;
-              if (!current) return;
-              canvas.updateTab(panelId, tabId, {
-                structureInspection: {
-                  ...current,
-                  mutationCamera,
-                  focusSelectionId: undefined,
-                },
-              });
-            }}
-          >
-            <option value="follow">Follow mutation</option>
-            <option value="keep">Keep view</option>
-          </select>
+          <span className="inline-block min-w-0">
+            <MenuNativeSelect
+              density="compact"
+              aria-label="Mutation camera"
+              value={inspection.mutationCamera ?? 'follow'}
+              onChange={(event) => {
+                const mutationCamera = event.target.value === 'keep' ? 'keep' : 'follow';
+                const canvas = useCanvasStore.getState();
+                const current = canvas.panels[panelId]?.tabs.find(
+                  (tab) => tab.id === tabId
+                )?.structureInspection;
+                if (!current) return;
+                canvas.updateTab(panelId, tabId, {
+                  structureInspection: {
+                    ...current,
+                    mutationCamera,
+                    focusSelectionId: undefined,
+                  },
+                });
+              }}
+            >
+              <option value="follow">Follow mutation</option>
+              <option value="keep">Keep view</option>
+            </MenuNativeSelect>
+          </span>
         </label>
         {inspection.savedViewReferenceId && !restoringScene && (
           <span role="status">Saved with coordinates</span>

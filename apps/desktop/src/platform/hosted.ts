@@ -193,6 +193,36 @@ const hostedImplemented: Partial<PlatformBridge> = {
   },
   workspaceMutations: { onLifecycle: () => () => undefined },
   fileAssociations: {
+    openPreview: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    adoptPreview: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    releasePreview: async () => {},
+    syncPreviewTabs: async () => {},
+    savePreview: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    readPreviewPackage: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    resolvePreviewImportSource: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    describeProjectPreviewPackage: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    readPreviewPresentation: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    readProjectPreviewPresentation: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    readProjectPreviewPackage: async () => {
+      throw new Error('External document packages require the desktop app.');
+    },
+    readPreviewBytes: async () => unavailable('fileAssociations.readPreviewBytes'),
     takePendingActivations: async () => [],
     materializeQuickLookPackage: async () =>
       unavailable('fileAssociations.materializeQuickLookPackage'),
@@ -203,6 +233,9 @@ const hostedImplemented: Partial<PlatformBridge> = {
     requestDefault: async () => unavailable('fileAssociations.requestDefault'),
   },
   db: withDurableBrowserSettings({
+    savedRowRecoveryGenerations: async () => unavailable('db.savedRowRecoveryGenerations'),
+    listSavedEntityRowVersions: async () => unavailable('db.listSavedEntityRowVersions'),
+    recoverSavedEntityRowVersion: async () => unavailable('db.recoverSavedEntityRowVersion'),
     health: async () => unavailable('db.health'),
     assertCanonicalSequenceSource: async () => {
       throw new Error(
@@ -256,6 +289,9 @@ const hostedImplemented: Partial<PlatformBridge> = {
     commitChatTurnTerminalState: hostedChatDb.commitChatTurnTerminalState,
     deleteConversation: hostedChatDb.deleteConversation,
     deleteMessage: hostedChatDb.deleteMessage,
+    toggleConversationPinned: hostedChatDb.toggleConversationPinned,
+    addMessage: hostedChatDb.addMessage,
+    setMessageReferences: hostedChatDb.setMessageReferences,
     allocatePrimerCatalogNumber: (workspaceId) => hostedDb.allocatePrimerCatalogNumber(workspaceId),
     replacePrimerProjection: (input) => hostedDb.replacePrimerProjection(input),
     ...hostedNotebookCommands,
@@ -276,7 +312,13 @@ const hostedImplemented: Partial<PlatformBridge> = {
     },
     onChanged: () => () => {},
   },
+  entityDiscovery: {
+    search: async () => unavailable('entityDiscovery.search'),
+    resolve: async () => unavailable('entityDiscovery.resolve'),
+    types: async () => unavailable('entityDiscovery.types'),
+  },
   notebook: {
+    migrateLegacyProjectFiles: async () => unavailable('notebook.migrateLegacyProjectFiles'),
     create: async () => unavailable('notebook.create'),
     completeLegacyDraftMigration: async () => unavailable('notebook.completeLegacyDraftMigration'),
     execute: async () => unavailable('notebook.execute'),
@@ -294,6 +336,16 @@ const hostedImplemented: Partial<PlatformBridge> = {
   lims: hostedLims,
   genome: hostedGenome,
   referenceAssets: hostedReferenceAssets,
+  comparisonSources: {
+    read: async () => unavailable('platform.comparisonSources.read'),
+    readWindow: async () => unavailable('platform.comparisonSources.readWindow'),
+  },
+  contactSources: {
+    read: async () => unavailable('platform.contactSources.read'),
+  },
+  sequenceDataLayers: {
+    run: async () => unavailable('platform.sequenceDataLayers.run'),
+  },
   trackViews: {
     locations: async () => unavailable('platform.trackViews.locations'),
     list: async () => unavailable('platform.trackViews.list'),
@@ -319,9 +371,11 @@ const hostedImplemented: Partial<PlatformBridge> = {
     setPosition: async () => undefined,
     getSize: async () => ({ width: window.innerWidth, height: window.innerHeight }),
     getPosition: async () => ({ x: 0, y: 0 }),
+    getDisplayColorSpace: async () => null,
     setZoomLevel: async () => ({ status: 'unavailable' }),
   },
   shell: {
+    savedFileSource: async () => {throw new Error('Saved native file versions require the desktop application.');},
     projectHistory: async () => unavailable('shell.projectHistory'),
     onProjectHistoryChanged: () => () => undefined,
     revealItemInDir: async () => unavailable('shell.revealItemInDir'),

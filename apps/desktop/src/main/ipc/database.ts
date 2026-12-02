@@ -1,3 +1,9 @@
+import { withCatalogFileSource } from '../catalog-file-source-retention';
+import {
+  listSavedEntityRowVersions,
+  recoverSavedEntityRowVersion,
+  savedRowRecoveryGenerations,
+} from '../saved-entity-row-recovery';
 import { registerAdmittedProjectRoot } from '../admitted-project-roots';
 import { toUserMessage } from '@waypoint/user-messages';
 import { createUserDialogs } from '../user-dialogs';
@@ -28,15 +34,17 @@ import {
   assertCanonicalSequenceSourceInDb,
   ensureSequenceIndexInDb,
 } from '../sequence-index-command';
-import { handleGroup, mainIpc } from '../../shared/ipc-contract';
-import { app, dialog } from 'electron';
-import Database from 'better-sqlite3';
+import { handleGroup } from '../../shared/ipc-contract';
+import { app, BrowserWindow, dialog } from 'electron';
+import type Database from 'better-sqlite3';
+import { openSqliteConnection } from '../sqlite-connection';
 import { join } from 'path';
 import { execFileSync } from 'child_process';
 import { globSync } from 'glob';
 import { buildDatabaseErrorDialog } from '../native-module-error';
 import { validateTerminalReferenceProposals } from '../../shared/chat-turn-ipc';
 import type {
+  ChatMessageIpcRow,
   ChatTurnIpcStatus,
   CommitChatTurnTerminalStateRequest,
   CommitChatTurnTerminalStateResult,
@@ -112,6 +120,7 @@ import {
 } from '../entity-projection-receipts';
 
 let db: Database.Database | null = null;
+let databaseClosedForShutdown = false;
 
 export { armRendererTransactionCrashCleanup } from '../workspace-sync-database-fence';
 
@@ -135,13 +144,17 @@ export function getDbPath(): string {
 }
 
 export function getDb(options: { interactive?: boolean } = {}): Database.Database {
+  if (databaseClosedForShutdown) {
+    throw new Error('Database has been closed for shutdown.');
+  }
   if (!db) {
     const dbPath = getDbPath();
     console.log('[DB] Opening database at:', dbPath);
     let opened: Database.Database | undefined;
     try {
-      opened = new Database(dbPath);
+      opened = openSqliteConnection(dbPath);
       opened.pragma('journal_mode = WAL');
+      opened.pragma('synchronous = FULL');
       opened.pragma('foreign_keys = ON');
       db = opened;
       console.log('[DB] Database opened successfully');
@@ -155,6 +168,7 @@ export function getDb(options: { interactive?: boolean } = {}): Database.Databas
 }
 
 export function reopenDatabase(): Database.Database {
+  databaseClosedForShutdown = false;
   if (db) {
     try {
       db.close();
@@ -339,6 +353,83 @@ export function deleteMessageInDb(database: Database.Database, messageId: string
   remove(messageId);
 }
 
+export function toggleConversationPinnedInDb(
+  database: Database.Database,
+  conversationId: string
+): { status: 'updated' | 'missing' | 'not_applied' | 'not_attested'; pinned: boolean } {
+  if (typeof conversationId !== 'string' || conversationId.trim().length === 0) {
+    throw new Error('Conversation id is required.');
+  }
+  const toggle = database.transaction(
+    (
+      id: string
+    ): { status: 'updated' | 'missing' | 'not_applied' | 'not_attested'; pinned: boolean } => {
+      const row = database.prepare('SELECT pinned FROM conversations WHERE id = ?').get(id) as
+        | { pinned: number }
+        | undefined;
+      if (!row) return { status: 'missing', pinned: false };
+      const newPinned = row.pinned === 1 ? 0 : 1;
+      const result = database
+        .prepare('UPDATE conversations SET pinned = ? WHERE id = ?')
+        .run(newPinned, id);
+      return {
+        status: result.changes === 1 ? 'updated' : 'not_applied',
+        pinned: newPinned === 1,
+      };
+    }
+  );
+  return toggle.immediate(conversationId);
+}
+
+export function addMessageInDb(
+  database: Database.Database,
+  message: ChatMessageIpcRow,
+  now = Date.now
+): void {
+  const insert = database.transaction((row: ChatMessageIpcRow) => {
+    database
+      .prepare(
+        `INSERT INTO messages (
+          id, conversation_id, turn_id, role, content, tool_name, tool_call_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.id,
+        row.conversation_id,
+        row.turn_id ?? null,
+        row.role,
+        row.content,
+        row.tool_name,
+        row.tool_call_id,
+        row.created_at
+      );
+    database
+      .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
+      .run(now(), row.conversation_id);
+  });
+  insert(message);
+}
+
+export function setMessageReferencesInDb(
+  database: Database.Database,
+  messageId: string,
+  referenceIds: string[]
+): void {
+  if (typeof messageId !== 'string' || messageId.trim().length === 0) {
+    throw new Error('Message id is required.');
+  }
+  const replace = database.transaction((id: string, refs: string[]) => {
+    database.prepare('DELETE FROM message_references WHERE message_id = ?').run(id);
+    const insert = database.prepare(
+      'INSERT INTO message_references (message_id, reference_id, position) VALUES (?, ?, ?)'
+    );
+    for (let i = 0; i < refs.length; i++) {
+      insert.run(id, refs[i], i);
+    }
+  });
+  replace(messageId, referenceIds);
+}
+
 export function commitChatTurnTerminalStateInDb(
   database: Database.Database,
   input: CommitChatTurnTerminalStateRequest,
@@ -450,54 +541,69 @@ function assertRendererSqlAllowed(database: Database.Database, sql: string): voi
 }
 
 export function registerDatabaseHandlers(resolveDatabase: () => Database.Database = getDb): void {
-  mainIpc.handle('db:select', (event, sql: string, params?: unknown[]) => {
-    const database = resolveDatabase();
-    return withRendererDatabaseRead(database, event.sender, () =>
-      withRendererEntitySql(database, sql, () => {
-        assertRendererSqlAllowed(database, sql);
-        const stmt = database.prepare(sql);
-        if (!stmt.reader || !stmt.readonly) {
-          throw new Error('db:select only accepts read-only queries');
-        }
-        if (params && params.length > 0) {
-          return stmt.all(...params) as SqliteIpcRow[];
-        }
-        return stmt.all() as SqliteIpcRow[];
-      })
-    );
-  });
-
-  mainIpc.handle(
-    'db:createChatTurnWithUserMessage',
-    (event, input: CreateChatTurnWithUserMessageRequest) => {
+  handleGroup(dbContract, {
+    select: (event, sql: string, params?: unknown[]) => {
+      const database = resolveDatabase();
+      return withRendererDatabaseRead(database, event.sender, () =>
+        withRendererEntitySql(database, sql, () => {
+          assertRendererSqlAllowed(database, sql);
+          const stmt = database.prepare(sql);
+          if (!stmt.reader || !stmt.readonly) {
+            throw new Error('db:select only accepts read-only queries');
+          }
+          if (params && params.length > 0) {
+            return stmt.all(...params) as SqliteIpcRow[];
+          }
+          return stmt.all() as SqliteIpcRow[];
+        })
+      );
+    },
+    createChatTurnWithUserMessage: (event, input: CreateChatTurnWithUserMessageRequest) => {
       const database = resolveDatabase();
       return withRendererDatabaseStatement(database, event.sender, () => {
         createChatTurnWithUserMessageInDb(database, input);
       });
-    }
-  );
-  mainIpc.handle(
-    'db:commitChatTurnTerminalState',
-    (event, input: CommitChatTurnTerminalStateRequest) => {
+    },
+    commitChatTurnTerminalState: (event, input: CommitChatTurnTerminalStateRequest) => {
       const database = resolveDatabase();
       return withRendererDatabaseStatement(database, event.sender, () =>
         commitChatTurnTerminalStateInDb(database, input)
       );
-    }
-  );
-  mainIpc.handle('db:deleteConversation', (event, conversationId: string) => {
-    const database = resolveDatabase();
-    return withRendererDatabaseStatement(database, event.sender, () => {
-      deleteConversationInDb(database, conversationId);
-    });
-  });
-  mainIpc.handle('db:deleteMessage', (event, messageId: string) => {
-    const database = resolveDatabase();
-    return withRendererDatabaseStatement(database, event.sender, () => {
-      deleteMessageInDb(database, messageId);
-    });
-  });
-  handleGroup(dbContract, {
+    },
+    deleteConversation: (event, conversationId: string) => {
+      const database = resolveDatabase();
+      return withRendererDatabaseStatement(database, event.sender, () => {
+        deleteConversationInDb(database, conversationId);
+      });
+    },
+    deleteMessage: (event, messageId: string) => {
+      const database = resolveDatabase();
+      return withRendererDatabaseStatement(database, event.sender, () => {
+        deleteMessageInDb(database, messageId);
+      });
+    },
+    savedRowRecoveryGenerations: (event) =>
+      withRendererDatabaseRead(resolveDatabase(), event.sender, () =>
+        savedRowRecoveryGenerations(resolveDatabase())
+      ),
+    listSavedEntityRowVersions: (event, query) =>
+      withRendererDatabaseRead(resolveDatabase(), event.sender, () =>
+        listSavedEntityRowVersions(resolveDatabase(), query)
+      ),
+    recoverSavedEntityRowVersion: async (event, request) => {
+      const window = BrowserWindow.fromWebContents(event.sender);
+      if (!window) throw new Error('Saved record recovery requires an open desktop window.');
+      const chosen = await dialog.showOpenDialog(window, {
+        title: 'Choose a folder for the recovered SQLite record',
+        buttonLabel: 'Recover a copy here',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (chosen.canceled || chosen.filePaths.length !== 1) return null;
+      const database = resolveDatabase();
+      return withRendererDatabaseRead(database, event.sender, () =>
+        recoverSavedEntityRowVersion(database, request, chosen.filePaths[0])
+      );
+    },
     health: (event) => withRendererDatabaseStatement(getDb(), event.sender, getDatabaseHealth),
     createEntityReference: (event, row) =>
       withRendererDatabaseStatement(resolveDatabase(), event.sender, () =>
@@ -652,8 +758,14 @@ export function registerDatabaseHandlers(resolveDatabase: () => Database.Databas
           database,
           input
         );
-        return withRendererDatabaseStatement(database, event.sender, () =>
-          registerWorkspaceFileInDb(database, input, sequenceFingerprint, admissionWitness)
+        return withCatalogFileSource(
+          database,
+          input,
+          () =>
+            withRendererDatabaseStatement(database, event.sender, () =>
+              registerWorkspaceFileInDb(database, input, sequenceFingerprint, admissionWitness)
+            ),
+          (row) => row.id,()=>withRendererDatabaseStatement(database,event.sender,()=>{})
         );
       };
       if (!input.workspaceRoot) {
@@ -732,6 +844,24 @@ export function registerDatabaseHandlers(resolveDatabase: () => Database.Databas
         })
       );
     },
+    toggleConversationPinned: (event, conversationId: string) => {
+      const database = resolveDatabase();
+      return withRendererDatabaseStatement(database, event.sender, () =>
+        toggleConversationPinnedInDb(database, conversationId)
+      );
+    },
+    addMessage: (event, message: ChatMessageIpcRow) => {
+      const database = resolveDatabase();
+      return withRendererDatabaseStatement(database, event.sender, () => {
+        addMessageInDb(database, message);
+      });
+    },
+    setMessageReferences: (event, messageId: string, referenceIds: string[]) => {
+      const database = resolveDatabase();
+      return withRendererDatabaseStatement(database, event.sender, () => {
+        setMessageReferencesInDb(database, messageId, referenceIds);
+      });
+    },
     bindCatalogEntityFile: async (
       event,
       inputValue: CatalogFileBindingRequest,
@@ -770,17 +900,23 @@ export function registerDatabaseHandlers(resolveDatabase: () => Database.Databas
         const sequenceFingerprint = declaredRoot
           ? await resolveBindingSequenceFingerprint(database, input)
           : undefined;
-        return withRendererDatabaseStatement(database, event.sender, () => {
-          assertEnrolledPrimerPhysicalMutationAllowed(database, [input.entityId]);
-          assertEnrolledPrimerPathMutationAllowed(database, affectedPaths);
-          return bindCatalogEntityFileInDb(
-            database,
-            input,
-            roots,
-            admissionWitness,
-            sequenceFingerprint
-          );
-        });
+        return withCatalogFileSource(
+          database,
+          input,
+          () =>
+            withRendererDatabaseStatement(database, event.sender, () => {
+              assertEnrolledPrimerPhysicalMutationAllowed(database, [input.entityId]);
+              assertEnrolledPrimerPathMutationAllowed(database, affectedPaths);
+              return bindCatalogEntityFileInDb(
+                database,
+                input,
+                roots,
+                admissionWitness,
+                sequenceFingerprint
+              );
+            }),
+          (row) => row.entity_id,()=>withRendererDatabaseStatement(database,event.sender,()=>{})
+        );
       };
       if (!declaredRoot && mutationToken) throw new Error('WORKSPACE_MUTATION_TOKEN_INVALID');
       if (!leaseRoot) return operation();
@@ -963,7 +1099,8 @@ export function registerDatabaseHandlers(resolveDatabase: () => Database.Databas
   });
 }
 
-export function closeDatabase(): void {
+export function closeDatabase(options: { allowReopen?: boolean } = {}): void {
+  databaseClosedForShutdown = options.allowReopen !== true;
   if (db) {
     db.close();
     db = null;

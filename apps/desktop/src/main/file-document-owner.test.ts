@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NativeFileDocumentOwner, type NativeFileDocumentRecord } from './file-document-owner';
 import { writeTextFileAtomicInMain } from './text-file-atomic';
 import type { FileDocumentClientOperation, FileDocumentSnapshot } from '../shared/file-document';
@@ -18,6 +18,9 @@ async function fixture(name: string, content: string, pause?: () => Promise<void
   const path = join(root, name);
   await writeFile(path, content);
   const records = new Map<string, NativeFileDocumentRecord>();
+  const storeRecord = vi.fn(async (record: NativeFileDocumentRecord) => {
+    records.set(record.path, structuredClone(record));
+  });
   const owner = new NativeFileDocumentOwner({
     admit: async (path) => ({ path, workspaceRoot: root, readOnly: false, assertCurrent() {} }),
     read: async (path) => readFile(path),
@@ -26,9 +29,7 @@ async function fixture(name: string, content: string, pause?: () => Promise<void
       await writeTextFileAtomicInMain(input);
     },
     loadRecord: async (path) => records.get(path),
-    storeRecord: async (record) => {
-      records.set(record.path, structuredClone(record));
-    },
+    storeRecord,
   });
   const inspect = () =>
     owner.execute({
@@ -49,10 +50,29 @@ async function fixture(name: string, content: string, pause?: () => Promise<void
       expectedRevision: snapshot.revision,
       operation,
     });
-  return { root, path, owner, records, inspect, command };
+  return { root, path, owner, records, inspect, command, storeRecord };
 }
 
 describe('native file working copies without a view', () => {
+  it('cannot publish an edit whose recovery write was refused', async () => {
+    const f = await fixture('notes.txt', 'original');
+    const first = await f.inspect();
+    const edit = (oldText: string, newText: string) =>
+      ({ kind: 'replace-string', oldText, newText }) as const;
+    const accepted = await f.command(first, edit('original', 'accepted'));
+    f.storeRecord.mockRejectedValueOnce(new Error('recovery unavailable'));
+    await expect(f.command(accepted, edit('accepted', 'refused'))).rejects.toThrow(
+      'recovery unavailable'
+    );
+    expect(await f.inspect()).toMatchObject({
+      revision: accepted.revision,
+      content: 'accepted',
+      dirty: true,
+    });
+    await f.command(accepted, { kind: 'save' });
+    expect(await readFile(f.path, 'utf8')).toBe('accepted');
+  });
+
   it.each([
     [
       '\uFEFFprint("agent draft")\r\n',
@@ -164,6 +184,40 @@ describe('native file working copies without a view', () => {
     expect(await readFile(f.path, 'utf8')).toBe('\uFEFFprint("agent durable")\r\n');
   });
 
+  it('settles an earlier save while a later refused recovery write remains isolated', async () => {
+    const write = Promise.withResolvers<void>();
+    const noteAttempt = Promise.withResolvers<void>();
+    const recovery = Promise.withResolvers<void>();
+    const f = await fixture('captured.txt', 'original', () => write.promise);
+    const first = await f.inspect();
+    const edit = await f.command(first, {
+      kind: 'replace-string',
+      oldText: 'original',
+      newText: 'accepted',
+    });
+    const inFlight = await f.command(edit, { kind: 'capture-save' });
+    f.storeRecord.mockImplementationOnce(async () => {
+      noteAttempt.resolve();
+      await recovery.promise;
+    });
+    const refused = f.command(inFlight, {
+      kind: 'replace-string',
+      oldText: 'accepted',
+      newText: 'refused',
+    });
+    await noteAttempt.promise;
+    write.resolve();
+    const rejection = expect(refused).rejects.toThrow('record unavailable');
+    recovery.reject(new Error('record unavailable'));
+    await rejection;
+    await f.owner.execute({
+      target: { documentId: first.documentId },
+      operation: { kind: 'await-save', saveCaptureId: inFlight.saveCaptureId! },
+    });
+    expect(await f.inspect()).toMatchObject({ content: 'accepted', dirty: false });
+    expect(f.records.get(f.path)).toMatchObject({ content: 'accepted', dirty: false });
+    expect(await readFile(f.path, 'utf8')).toBe('accepted');
+  });
   it('acknowledges a private save capture while retaining later typing before disk completion', async () => {
     const gate = Promise.withResolvers<void>();
     const f = await fixture('capture.py', 'before', () => gate.promise);
@@ -243,6 +297,120 @@ describe('native file working copies without a view', () => {
       '\uFEFFname,value\r\nalpha,"quoted,""value""\nnext"\r\n'
     );
   });
+
+  it.each([false, true])(
+    'publishes failed-save completion without hiding another captured save: overlapping=%s',
+    async (overlapping) => {
+      const gate = Promise.withResolvers<void>();
+      const failure = new Error('EACCES: controlled captured save failure');
+      const f = await fixture('failed-capture.txt', 'before', () => gate.promise);
+      const published: FileDocumentSnapshot[] = [];
+      f.owner.subscribe((snapshot) => published.push(snapshot));
+      const first = await f.command(await f.inspect(), {
+        kind: 'replace-text',
+        from: 0,
+        to: 6,
+        text: 'first',
+      });
+      const capture = (snapshot: FileDocumentSnapshot) =>
+        f.owner.execute(
+          {
+            target: { documentId: snapshot.documentId },
+            expectedRevision: snapshot.revision,
+            projection: 'document',
+            operation: { kind: 'capture-save' },
+          },
+          'renderer'
+        );
+      const captures = [await capture(first)];
+      if (overlapping) {
+        const later = await f.command(first, {
+          kind: 'replace-text',
+          from: 0,
+          to: 5,
+          text: 'later',
+        });
+        captures.push(await capture(later));
+      }
+      expect(captures.every((snapshot) => snapshot.saving)).toBe(true);
+      const count = published.length;
+      const outcomes = Promise.allSettled(
+        captures.map((snapshot) =>
+          f.owner.execute(
+            {
+              target: { documentId: snapshot.documentId },
+              projection: 'document',
+              operation: { kind: 'await-save', saveCaptureId: snapshot.saveCaptureId! },
+            },
+            'renderer'
+          )
+        )
+      );
+      gate.reject(failure);
+      expect((await outcomes).every((result) => result.status === 'rejected')).toBe(true);
+      expect(published.slice(count).map((snapshot) => snapshot.saving)).toEqual(
+        overlapping ? [true, false] : [false]
+      );
+      expect(published.at(-1)).toMatchObject({
+        saving: false,
+        dirty: true,
+        content: overlapping ? 'later' : 'first',
+      });
+      expect(await readFile(f.path, 'utf8')).toBe('before');
+    }
+  );
+
+  it.each(['saved', 'write refused', 'write refused and logger unavailable'])(
+    'preserves the save outcome when a completion subscriber fails: %s',
+    async (outcome) => {
+      const gate = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const writeFailure = new Error('EACCES: original file write denied');
+      const notificationFailure = new Error('EPIPE: renderer notification unavailable');
+      const f = await fixture('notification.txt', 'before', async () => {
+        entered.resolve();
+        await gate.promise;
+      });
+      const changed = await f.command(await f.inspect(), {
+        kind: 'replace-text',
+        from: 0,
+        to: 6,
+        text: 'draft',
+      });
+      const save = f.command(changed, { kind: 'save' });
+      const settled = save.then(
+        (value) => ({ value, error: null }),
+        (error: unknown) => ({ value: null, error })
+      );
+      await entered.promise;
+      const published: FileDocumentSnapshot[] = [];
+      f.owner.subscribe(() => {
+        throw notificationFailure;
+      });
+      f.owner.subscribe((snapshot) => published.push(snapshot));
+      const report = vi.spyOn(console, 'error').mockImplementation(() => {
+        if (outcome.endsWith('logger unavailable')) throw new Error('Diagnostic sink unavailable');
+      });
+      try {
+        if (outcome === 'saved') gate.resolve();
+        else gate.reject(writeFailure);
+        const result = await settled;
+        if (outcome === 'saved') {
+          expect(result.error).toBeNull();
+          expect(result.value).toMatchObject({ saving: false, dirty: false });
+        } else expect(result.error).toBe(writeFailure);
+        expect(await readFile(f.path, 'utf8')).toBe(outcome === 'saved' ? 'draft' : 'before');
+        expect(published.at(-1)).toMatchObject({ saving: false, content: 'draft' });
+        expect(report).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.objectContaining({ filePath: f.path, documentId: changed.documentId }),
+          notificationFailure
+        );
+      } finally {
+        report.mockRestore();
+      }
+    }
+  );
 
   it('retains a later edit while its captured save publishes', async () => {
     let release!: () => void, begun!: () => void;

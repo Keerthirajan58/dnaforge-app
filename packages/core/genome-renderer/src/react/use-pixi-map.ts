@@ -1,6 +1,18 @@
+import {
+  comparisonPlot,
+  resolveComparisonCamera,
+  zoomComparisonCamera,
+} from '../comparison-projection';
+import {
+  assertContactProjection,
+  contactPlotRect,
+  resolveContactCamera,
+  zoomContactCamera,
+} from '../contact-projection';
 import type { PixiPresentedFrame } from './types';
 
-import { useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import { useRef, useEffect, useLayoutEffect, useCallback, useState } from 'react';
+import 'pixi.js/unsafe-eval';
 import { Application } from 'pixi.js';
 import {
   PixiStadiumRenderer,
@@ -130,20 +142,26 @@ type PixiMapImplOptions = UsePixiMapOptions & {
 
 export type UseIndexedPixiMapOptions = Omit<UsePixiMapOptions, 'circular'>;
 
-export function usePixiMap(options: UsePixiMapOptions): {
+export interface UsePixiMapResult {
   containerRef: React.RefObject<HTMLDivElement>;
   handle: PixiMapHandle;
-} {
+  fatalFrameError: WebGLFatalFrameCircuitSnapshot | null;
+  webglContextLost: boolean;
+  recoverRenderer: () => void;
+}
+
+export function usePixiMap(options: UsePixiMapOptions): UsePixiMapResult {
   return usePixiMapImpl({
     ...options,
-    rendererKind: options.circular ? 'stadium' : 'sequence',
+    circular: options.contactProjection || options.comparisonProjection ? false : options.circular,
+    rendererKind:
+      options.circular && !options.contactProjection && !options.comparisonProjection
+        ? 'stadium'
+        : 'sequence',
   });
 }
 
-export function useIndexedPixiMap(options: UseIndexedPixiMapOptions): {
-  containerRef: React.RefObject<HTMLDivElement>;
-  handle: PixiMapHandle;
-} {
+export function useIndexedPixiMap(options: UseIndexedPixiMapOptions): UsePixiMapResult {
   return usePixiMapImpl({
     ...options,
     circular: false,
@@ -151,10 +169,7 @@ export function useIndexedPixiMap(options: UseIndexedPixiMapOptions): {
   });
 }
 
-function usePixiMapImpl(options: PixiMapImplOptions): {
-  containerRef: React.RefObject<HTMLDivElement>;
-  handle: PixiMapHandle;
-} {
+function usePixiMapImpl(options: PixiMapImplOptions): UsePixiMapResult {
   const containerRef = useRef<HTMLDivElement>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -167,6 +182,14 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     resident: AnnotationResidentPagePublication | undefined;
   } | null>(null);
   const stateRef = useRef<RenderState>({
+    contactProjection: options.contactProjection,
+    comparisonProjection: options.comparisonProjection,
+    comparisonCamera: null,
+    hoveredComparison: null,
+    selectedComparison: null,
+    contactCamera: null,
+    hoveredContact: null,
+    selectedContact: null,
     performanceMode: options.performanceMode ?? 'default',
     morph: options.morph ?? 0,
     viewOffset: 0,
@@ -211,6 +234,16 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
 
   const visibleRef = useRef(true);
   const renderLoopRef = useRef<WebGLRenderLoop | null>(null);
+  const postCommitRenderLoopRef = useRef<WebGLRenderLoop | null>(null);
+  const renderAfterReactCommit = useCallback(() => {
+    const loop = renderLoopRef.current;
+    if (!loop || postCommitRenderLoopRef.current === loop) return;
+    postCommitRenderLoopRef.current = loop;
+    queueMicrotask(() => {
+      if (postCommitRenderLoopRef.current === loop) postCommitRenderLoopRef.current = null;
+      if (renderLoopRef.current === loop) loop.renderNow();
+    });
+  }, []);
   const renderRevisionRef = useRef(0);
 
   const presentedFrameListenersRef = useRef(new Set<(receipt: PixiPresentedFrame) => void>());
@@ -244,6 +277,14 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
   const frameCountRef = useRef(0);
   const lastFrameTRef = useRef(0);
   const fatalFrameCircuitRef = useRef<WebGLFatalFrameCircuitSnapshot | null>(null);
+  const [fatalFrameError, setFatalFrameError] = useState<WebGLFatalFrameCircuitSnapshot | null>(
+    null
+  );
+  const [webglContextLost, setWebglContextLost] = useState(false);
+  const recoverRendererImplRef = useRef<(() => void) | null>(null);
+  const recoverRenderer = useCallback(() => {
+    recoverRendererImplRef.current?.();
+  }, []);
   const frameCircuitIsOpen = useCallback(() => fatalFrameCircuitRef.current !== null, []);
 
   const resumeTickRef = useRef<(() => void) | null>(null);
@@ -256,6 +297,18 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
   const pendingViewCenterBpRef = useRef<number | null>(null);
 
   const getViewCenter = useCallback((): number | null => {
+    const current = stateRef.current;
+    if (current.comparisonProjection) {
+      const camera = resolveComparisonCamera(
+        current.comparisonProjection,
+        current.comparisonCamera
+      );
+      return (camera.startColumn + camera.endColumn) / 2;
+    }
+    if (current.contactProjection) {
+      const camera = resolveContactCamera(current.contactProjection, current.contactCamera);
+      return (camera.xStart + camera.xEnd) / 2;
+    }
     const renderer = rendererRef.current as
       | {
           getViewCenterBp?: (state: RenderState) => number;
@@ -427,11 +480,12 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     });
     invalidateRender();
 
-    if (backingChanged) renderLoopRef.current?.renderNow();
+    if (backingChanged) renderAfterReactCommit();
   }, [
     frameCircuitIsOpen,
     invalidateRender,
     mutateDisplayGeometryPreservingCenter,
+    renderAfterReactCommit,
     options.width,
     options.height,
     options.geometryHeight,
@@ -500,6 +554,38 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     stateRef.current.sequencePresentation = options.sequencePresentation;
     invalidateRender();
   }, [invalidateRender, options.annotationChangeDecorations, options.sequencePresentation]);
+
+  useLayoutEffect(() => {
+    const state = stateRef.current;
+    const projection = options.comparisonProjection;
+    if (state.comparisonProjection?.id !== projection?.id) {
+      state.hoveredComparison = null;
+      state.selectedComparison = null;
+      state.comparisonCamera = null;
+    }
+    state.comparisonProjection = projection;
+    if (projection)
+      state.comparisonCamera = resolveComparisonCamera(projection, state.comparisonCamera);
+    interactionRef.current?.cancelGesture?.();
+    interactionRef.current?.cancelMotion();
+    invalidateRender();
+  }, [invalidateRender, options.comparisonProjection]);
+
+  useLayoutEffect(() => {
+    const projection = options.contactProjection;
+    if (projection) assertContactProjection(projection);
+    const state = stateRef.current;
+    if (state.contactProjection?.id !== projection?.id) {
+      state.hoveredContact = null;
+      state.selectedContact = null;
+      state.contactCamera = null;
+    }
+    state.contactProjection = projection;
+    interactionRef.current?.cancelGesture?.();
+    if (projection) state.contactCamera = resolveContactCamera(projection, state.contactCamera);
+    interactionRef.current?.cancelMotion();
+    invalidateRender();
+  }, [invalidateRender, options.contactProjection]);
 
   useEffect(() => {
     stateRef.current.showResidueNumbers = options.showResidueNumbers ?? false;
@@ -658,6 +744,7 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     });
 
     let destroyed = false;
+    let contextLost = false;
     let app: Application | null = null;
     let appProfile: PixiApplicationProfile | null = null;
     type PixiInitLifecycle = 'idle' | 'initializing' | 'ready' | 'failed';
@@ -679,7 +766,8 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     const IDLE_RELEASE_MS = hiddenMapIdlePolicy === 'bounded-lru' ? 60_000 : 3_000;
     const idleReleaseReason = hiddenMapIdlePolicy === 'bounded-lru' ? 'idle-release' : 'idle-hide';
 
-    const reusesPixiApplications = hiddenMapIdlePolicy !== 'short-timeout';
+    const reusesPixiApplications =
+      options.rendererKind === 'indexed' || hiddenMapIdlePolicy !== 'short-timeout';
 
     let portalResizeSettling = false;
     let portalResizeStability: PortalWidthStability = INITIAL_PORTAL_WIDTH_STABILITY;
@@ -782,6 +870,7 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     const resumeLiveApp = (reason: string) => {
       if (
         frameCircuitIsOpen() ||
+        contextLost ||
         initLifecycle !== 'ready' ||
         !app ||
         appRef.current !== app ||
@@ -836,6 +925,7 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     const requestInit = () => {
       if (
         frameCircuitIsOpen() ||
+        contextLost ||
         destroyed ||
         initLifecycle === 'initializing' ||
         initLifecycle === 'ready' ||
@@ -907,6 +997,24 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     };
     requestInitRef.current = requestInit;
 
+    const recoverRendererFromFailure = () => {
+      if (destroyed) return;
+      contextLost = false;
+      fatalFrameCircuitRef.current = null;
+      setFatalFrameError(null);
+      setWebglContextLost(false);
+      if (initRetryTimer !== null) {
+        clearTimeout(initRetryTimer);
+        initRetryTimer = null;
+      }
+      initAttempt = 0;
+      teardownPixi('manual-recovery');
+      if (visibleRef.current || isContainerActuallyVisible()) {
+        requestInit();
+      }
+    };
+    recoverRendererImplRef.current = recoverRendererFromFailure;
+
     const intersectionCallbackAuthority = createDisposableCallbackAuthority<
       Parameters<IntersectionObserverCallback>
     >((entries) => {
@@ -932,7 +1040,7 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
         hiddenMapRetention.release(instanceId);
         if (initLifecycle !== 'ready' && !destroyed) {
           requestInit();
-        } else if (app && initLifecycle === 'ready') {
+        } else if (app && initLifecycle === 'ready' && !contextLost) {
           resumeTickRef.current?.();
         }
       } else {
@@ -1001,8 +1109,8 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
       }
       hiddenMapRetention.release(instanceId);
 
-      if (app && initLifecycle === 'ready') {
-        renderLoopRef.current?.renderNow();
+      if (app && initLifecycle === 'ready' && !contextLost && !frameCircuitIsOpen()) {
+        renderAfterReactCommit();
         renderLoopRef.current?.resume();
       } else {
         requestInit();
@@ -1057,6 +1165,8 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     armDevicePixelRatioWatch();
 
     const initPixi = async () => {
+      await Promise.resolve();
+      if (destroyed) return;
       const current = optionsRef.current;
       if (!current.genome) return;
       const measuredSize = measureContainerSize();
@@ -1119,6 +1229,7 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
         try {
           await ptimeAsync('pixi.app.init', () =>
             pixiApp.init({
+              preference: ['webgl'],
               width: initWidth,
               height: initHeight,
               backgroundColor: webglThemeForMode(stateRef.current.themeMode).background,
@@ -1302,13 +1413,29 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
 
       const canvasEl = pixiApp.canvas as HTMLCanvasElement;
       const handleContextLost = (event: Event) => {
+        event.preventDefault();
         recordWebGLTrace('webgl-context-lost', {
           instance: instanceId,
           cancelable: event.cancelable,
         });
+        if (destroyed || !isCurrentPixiApp(pixiApp)) return;
+        contextLost = true;
+        renderLoopRef.current?.stop();
+        setWebglContextLost(true);
+        optionsRef.current.onWebGLContextLost?.();
       };
       const handleContextRestored = () => {
         recordWebGLTrace('webgl-context-restored', { instance: instanceId });
+        if (destroyed || !isCurrentPixiApp(pixiApp)) return;
+        contextLost = false;
+        fatalFrameCircuitRef.current = null;
+        setFatalFrameError(null);
+        setWebglContextLost(false);
+        optionsRef.current.onWebGLContextRestored?.();
+        teardownPixi('webgl-context-restored');
+        if (visibleRef.current || isContainerActuallyVisible()) {
+          requestInit();
+        }
       };
       canvasEl.addEventListener('webglcontextlost', handleContextLost);
       canvasEl.addEventListener('webglcontextrestored', handleContextRestored);
@@ -1351,7 +1478,8 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
         postPresentWorkRef,
         isDestroyed: () => destroyed,
         onFatalFrameError: (failure) => {
-          fatalFrameCircuitRef.current ??= Object.freeze({
+          const isNewCircuit = fatalFrameCircuitRef.current === null;
+          const circuitSnapshot = (fatalFrameCircuitRef.current ??= Object.freeze({
             status: 'open',
             instance: failure.instance,
             phase: failure.phase,
@@ -1366,7 +1494,11 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
             width: failure.width,
             height: failure.height,
             openedAt: performance.now(),
-          });
+          }));
+          if (isNewCircuit) {
+            setFatalFrameError(circuitSnapshot);
+            optionsRef.current.onFatalFrameError?.(circuitSnapshot);
+          }
 
           try {
             interactionRef.current?.cleanup();
@@ -1430,13 +1562,18 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
       unregisterWebGLInstance(instanceId);
       resumeTickRef.current = null;
       if (requestInitRef.current === requestInit) requestInitRef.current = null;
+      if (recoverRendererImplRef.current === recoverRendererFromFailure) {
+        recoverRendererImplRef.current = null;
+      }
       pendingViewCenterBpRef.current = null;
     };
   }, [
     !!options.genome,
     mutateDisplayGeometryPreservingCenter,
+    renderAfterReactCommit,
     options.circular,
     options.hiddenMapIdlePolicy,
+    options.rendererKind,
     options.performanceMode,
     options.antialias,
     options.resolution,
@@ -1592,6 +1729,15 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
   ]);
 
   const getViewportRange = useCallback((): { start: number; end: number } | null => {
+    const state = stateRef.current;
+    if (state.comparisonProjection) {
+      const camera = resolveComparisonCamera(state.comparisonProjection, state.comparisonCamera);
+      return { start: camera.startColumn, end: camera.endColumn };
+    }
+    if (state.contactProjection) {
+      const camera = resolveContactCamera(state.contactProjection, state.contactCamera);
+      return { start: camera.xStart, end: camera.xEnd };
+    }
     const center = getViewCenter();
     const genomeLength = genomeRef.current?.length;
     const zoom = stateRef.current.zoom;
@@ -1612,6 +1758,44 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
   }, [getViewCenter]);
 
   const handle: PixiMapHandle = {
+    getComparisonCamera: useCallback(() => {
+      const state = stateRef.current;
+      return state.comparisonProjection
+        ? resolveComparisonCamera(state.comparisonProjection, state.comparisonCamera)
+        : null;
+    }, []),
+    setComparisonCamera: useCallback(
+      (camera) => {
+        const state = stateRef.current;
+        if (!state.comparisonProjection) return null;
+        interactionRef.current?.cancelGesture?.();
+        interactionRef.current?.cancelMotion();
+        state.comparisonCamera = resolveComparisonCamera(state.comparisonProjection, camera);
+        optionsRef.current.onComparisonCameraChange?.(state.comparisonCamera, 'scroll');
+        invalidateRender();
+        return { ...state.comparisonCamera };
+      },
+      [invalidateRender]
+    ),
+    getContactCamera: useCallback(() => {
+      const state = stateRef.current;
+      return state.contactProjection
+        ? resolveContactCamera(state.contactProjection, state.contactCamera)
+        : null;
+    }, []),
+    setContactCamera: useCallback(
+      (camera) => {
+        const state = stateRef.current;
+        if (!state.contactProjection) return null;
+        interactionRef.current?.cancelGesture?.();
+        interactionRef.current?.cancelMotion();
+        state.contactCamera = resolveContactCamera(state.contactProjection, camera);
+        optionsRef.current.onContactCameraChange?.(state.contactCamera, 'scroll');
+        invalidateRender();
+        return { ...state.contactCamera };
+      },
+      [invalidateRender]
+    ),
     getState: useCallback(() => stateRef.current, []),
     requestRender: useCallback(() => {
       invalidateRender();
@@ -1630,6 +1814,14 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     getViewCenter,
     getViewportRange,
     getZoomBounds: useCallback(() => {
+      const comparison = stateRef.current.comparisonProjection;
+      if (comparison) return { min: 1, max: comparison.layout.columnLength };
+      const projection = stateRef.current.contactProjection;
+      if (projection)
+        return {
+          min: 1,
+          max: Math.min(projection.xReference.length, projection.yReference.length),
+        };
       const renderer = rendererRef.current as
         | {
             getMinZoom?: (state: RenderState) => number;
@@ -1645,6 +1837,18 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
       return max < min ? { min: max, max: min } : { min, max };
     }, []),
     getCameraCenter: useCallback(() => {
+      const current = stateRef.current;
+      if (current.comparisonProjection) {
+        const camera = resolveComparisonCamera(
+          current.comparisonProjection,
+          current.comparisonCamera
+        );
+        return (camera.startColumn + camera.endColumn) / 2;
+      }
+      if (current.contactProjection) {
+        const camera = resolveContactCamera(current.contactProjection, current.contactCamera);
+        return (camera.xStart + camera.xEnd) / 2;
+      }
       const renderer = rendererRef.current as
         | {
             getViewCenterBp?: (state: RenderState) => number;
@@ -1707,6 +1911,43 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     setZoom: useCallback(
       (zoom: number) => {
         if (frameCircuitIsOpen()) return;
+        const state = stateRef.current;
+        if (state.comparisonProjection) {
+          interactionRef.current?.cancelGesture?.();
+          const projection = state.comparisonProjection;
+          const camera = resolveComparisonCamera(projection, state.comparisonCamera);
+          const currentZoom =
+            projection.layout.columnLength / (camera.endColumn - camera.startColumn);
+          const plot = comparisonPlot(state.width, state.height);
+          state.comparisonCamera = zoomComparisonCamera(
+            projection,
+            camera,
+            zoom / currentZoom,
+            plot.x + plot.width / 2,
+            plot
+          );
+          optionsRef.current.onComparisonCameraChange?.(state.comparisonCamera, 'zoom');
+          invalidateRender();
+          return;
+        }
+        if (state.contactProjection) {
+          interactionRef.current?.cancelGesture?.();
+          const projection = state.contactProjection;
+          const camera = resolveContactCamera(projection, state.contactCamera);
+          const currentZoom = projection.xReference.length / (camera.xEnd - camera.xStart);
+          const plot = contactPlotRect(state.width, state.height);
+          state.contactCamera = zoomContactCamera(
+            projection,
+            camera,
+            zoom / currentZoom,
+            plot.x + plot.width / 2,
+            plot.y + plot.height / 2,
+            plot
+          );
+          optionsRef.current.onContactCameraChange?.(state.contactCamera, 'zoom');
+          invalidateRender();
+          return;
+        }
         if (stateRef.current.zoom !== zoom) interactionRef.current?.cancelMotion();
         stateRef.current.zoom = zoom;
         invalidateRender();
@@ -1725,6 +1966,34 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     setCameraViewport: useCallback(
       (startBp: number, endBp: number) => {
         if (frameCircuitIsOpen()) return null;
+        const state = stateRef.current;
+        if (state.comparisonProjection) {
+          if (!Number.isFinite(startBp) || !Number.isFinite(endBp) || endBp <= startBp) return null;
+          interactionRef.current?.cancelGesture?.();
+          state.comparisonCamera = resolveComparisonCamera(state.comparisonProjection, {
+            projectionId: state.comparisonProjection.id,
+            startColumn: startBp,
+            endColumn: endBp,
+          });
+          optionsRef.current.onComparisonCameraChange?.(state.comparisonCamera, 'zoom');
+          invalidateRender();
+          return {
+            start: state.comparisonCamera.startColumn,
+            end: state.comparisonCamera.endColumn,
+          };
+        }
+        if (state.contactProjection) {
+          if (!Number.isFinite(startBp) || !Number.isFinite(endBp) || endBp <= startBp) return null;
+          interactionRef.current?.cancelGesture?.();
+          state.contactCamera = resolveContactCamera(state.contactProjection, {
+            ...resolveContactCamera(state.contactProjection, state.contactCamera),
+            xStart: startBp,
+            xEnd: endBp,
+          });
+          optionsRef.current.onContactCameraChange?.(state.contactCamera, 'zoom');
+          invalidateRender();
+          return { start: state.contactCamera.xStart, end: state.contactCamera.xEnd };
+        }
         let committedRange: { start: number; end: number } | null = null;
         stateRef.current.viewportRange = [startBp, endBp];
         const visibleBp = endBp - startBp;
@@ -1775,6 +2044,38 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
     setViewCenter: useCallback(
       (centerBp: number) => {
         if (frameCircuitIsOpen()) return;
+        const state = stateRef.current;
+        if (state.comparisonProjection) {
+          if (!Number.isFinite(centerBp)) return;
+          interactionRef.current?.cancelGesture?.();
+          const camera = resolveComparisonCamera(
+            state.comparisonProjection,
+            state.comparisonCamera
+          );
+          const span = camera.endColumn - camera.startColumn;
+          state.comparisonCamera = resolveComparisonCamera(state.comparisonProjection, {
+            projectionId: state.comparisonProjection.id,
+            startColumn: centerBp - span / 2,
+            endColumn: centerBp + span / 2,
+          });
+          optionsRef.current.onComparisonCameraChange?.(state.comparisonCamera, 'scroll');
+          invalidateRender();
+          return;
+        }
+        if (state.contactProjection) {
+          if (!Number.isFinite(centerBp)) return;
+          interactionRef.current?.cancelGesture?.();
+          const camera = resolveContactCamera(state.contactProjection, state.contactCamera);
+          const span = camera.xEnd - camera.xStart;
+          state.contactCamera = resolveContactCamera(state.contactProjection, {
+            ...camera,
+            xStart: centerBp - span / 2,
+            xEnd: centerBp + span / 2,
+          });
+          optionsRef.current.onContactCameraChange?.(state.contactCamera, 'scroll');
+          invalidateRender();
+          return;
+        }
         const currentCenter = getViewCenter();
         if (currentCenter === null || Math.abs(currentCenter - centerBp) > 1e-7)
           interactionRef.current?.cancelMotion();
@@ -1838,7 +2139,8 @@ function usePixiMapImpl(options: PixiMapImplOptions): {
       if (optionsRef.current.circular) return null;
       return r as PixiLinearRenderer;
     }, []),
+    recoverRenderer,
   };
 
-  return { containerRef, handle };
+  return { containerRef, handle, fatalFrameError, webglContextLost, recoverRenderer };
 }

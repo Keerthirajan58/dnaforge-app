@@ -46,7 +46,7 @@ import * as databaseModule from './ipc/database';
 import { registerLimsIpcHandlers, registerLimsEntityInDb } from './lims';
 import * as migrationAdmission from './workspace-migration-admission';
 import { replaceNativeCatalogRecordInsideTx, insertAuditEvent } from './lims-engine-core';
-import { limsEntityFromRow } from '../shared/lims';
+import { limsEntityFromRow } from '@waypoint/scientific-artifacts/shared/lims';
 import { getEntityRowById } from './lims-engine-core';
 import { canonicalNativeMutationRequest } from './native-mutation-request';
 import { reconcileNativeCatalogRecordsFromFile } from './native-catalog-record-reconcile';
@@ -922,6 +922,20 @@ describe('portable catalog record edits', () => {
     expect(() => assertNativeCatalogRecordPublicationsSettled(db, workspacePath)).not.toThrow();
   });
 
+  it('rechecks the caller after waiting for a database fence and releases it on cancellation', async () => {
+    const release = await acquireWorkspaceSyncDatabaseFence(db);
+    let current = true;
+    const recovery = recoverNativeCatalogRecordsWithDatabaseFence(db, workspacePath, () => {
+      if (!current) throw new Error('Renderer reloaded');
+    });
+    current = false;
+    release();
+    await expect(recovery).rejects.toThrow('Renderer reloaded');
+    await expect(
+      recoverNativeCatalogRecordsWithDatabaseFence(db, workspacePath)
+    ).resolves.toBeUndefined();
+  });
+
   it("does not recover through another owner's database fence", async () => {
     vi.spyOn(publication, 'publishNativeCatalogBytes').mockRejectedValueOnce(
       new Error('Interrupted edit')
@@ -989,6 +1003,8 @@ describe('portable catalog record edits', () => {
 
   it('requires a pending edit to settle before a sync snapshot can include its catalog', async () => {
     const { buildWorkspaceSyncSnapshot } = await import('./workspace-sync-snapshotter');
+    const { initManagedRepo } = await import('./workspace-git');
+    await initManagedRepo(workspacePath);
     const publish = vi
       .spyOn(publication, 'publishNativeCatalogBytes')
       .mockRejectedValueOnce(new Error('Interrupted edit'));
@@ -1081,10 +1097,10 @@ describe('portable catalog record edits', () => {
     });
     const result = await worker.flushWorkspace('reagents-workspace');
     expect(result.status, JSON.stringify(result)).toBe('uploaded');
-    expect(readStoragePolicy).toHaveBeenCalledExactlyOnceWith(
-      '11111111-1111-4111-8111-111111111111',
-      'test-account'
-    );
+    expect(readStoragePolicy.mock.calls).toEqual([
+      ['11111111-1111-4111-8111-111111111111', 'test-account'],
+      ['11111111-1111-4111-8111-111111111111', 'test-account'],
+    ]);
     expect(createVersion).toHaveBeenCalledOnce();
     expect(uploadedBytes).toEqual(await readFile(catalog()));
     expect(parseNativeWorkspaceManifest(uploadedBytes!.toString('utf8')).entities[0].name).toBe(

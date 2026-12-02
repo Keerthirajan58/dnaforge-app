@@ -1,22 +1,26 @@
-import type { EntitySchemaFieldSnapshot } from '../../../../shared/entity-schema';
+import {
+  entityKindLabel,
+  schemaEntityTypeLabel,
+} from '@waypoint/scientific-artifacts/shared/entity-types';
+import type { EntitySchemaFieldSnapshot } from '@waypoint/scientific-artifacts/shared/entity-schema';
 import {
   resolvedEntitySchemaFields,
   resolvedEntitySchemaProperties,
   type SequenceDerivedPropertyDefinition,
-} from '../../../../shared/sequence-entity-schema';
+} from '@waypoint/scientific-artifacts/shared/sequence-entity-schema';
 import type {
   LimsRegistrySort,
   LimsRegistrySortColumn,
   LimsSchemaDefinitionView,
-} from '../../../../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 
 export const REGISTRY_SORT_OPTIONS: Array<{ value: LimsRegistrySort; label: string }> = [
   { value: 'updated_desc', label: 'Newest updated' },
   { value: 'updated_asc', label: 'Oldest updated' },
   { value: 'name_asc', label: 'Name A-Z' },
   { value: 'name_desc', label: 'Name Z-A' },
-  { value: 'kind_asc', label: 'Schema A-Z' },
-  { value: 'kind_desc', label: 'Schema Z-A' },
+  { value: 'kind_asc', label: 'Entity type A-Z' },
+  { value: 'kind_desc', label: 'Entity type Z-A' },
   { value: 'status_asc', label: 'Status A-Z' },
   { value: 'status_desc', label: 'Status Z-A' },
   { value: 'registry_id_asc', label: 'ID ascending' },
@@ -25,7 +29,7 @@ export const REGISTRY_SORT_OPTIONS: Array<{ value: LimsRegistrySort; label: stri
 
 export const REGISTRY_PAGE_SIZE = 50;
 
-export type RegistryFilterType = 'text' | 'categorical' | 'date';
+export type RegistryFilterType = 'text' | 'categorical' | 'date' | 'schema-date';
 
 export interface RegistryColumnDef {
   key: string;
@@ -34,7 +38,7 @@ export interface RegistryColumnDef {
   width: number;
   align?: 'right';
   filter?: RegistryFilterType;
-  options?: readonly { value: string; label: string }[];
+  options?: readonly { value: string; label: string; count?: number }[];
   field?: EntitySchemaFieldSnapshot;
   property?: SequenceDerivedPropertyDefinition;
 }
@@ -56,7 +60,7 @@ export const REGISTRY_COLUMNS: RegistryColumnDef[] = [
   { key: 'registryId', label: 'ID', sort: 'registry_id', width: 96, filter: 'text' },
   {
     key: 'kind',
-    label: 'Schema',
+    label: 'Entity type',
     sort: 'kind',
     width: 140,
     filter: 'categorical',
@@ -72,9 +76,28 @@ export const REGISTRY_COLUMNS: RegistryColumnDef[] = [
   { key: 'actions', label: 'Actions', width: 64, align: 'right' },
 ];
 
+export function registryKindFilterChoices(
+  availableKinds: readonly { kind: string; count: number }[],
+  selected: readonly string[],
+  schemas: readonly LimsSchemaDefinitionView[]
+): { value: string; label: string; count: number }[] {
+  const counts = new Map(availableKinds.map(({ kind, count }) => [kind, count]));
+  for (const kind of selected) if (!counts.has(kind)) counts.set(kind, 0);
+  const labels = new Map(
+    schemas.map((schema) => [schema.entityKind, schemaEntityTypeLabel(schema)])
+  );
+  return [...counts]
+    .map(([value, count]) => ({
+      value,
+      label: labels.get(value) ?? entityKindLabel(value),
+      count,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value));
+}
+
 export function registryColumnsForSchema(
   schema: LimsSchemaDefinitionView | null | undefined,
-  schemaOptions: readonly { value: string; label: string }[] = []
+  schemaOptions: readonly { value: string; label: string; count?: number }[] = []
 ): RegistryColumnDef[] {
   const system = REGISTRY_COLUMNS.map((column) =>
     column.key === 'kind' ? { ...column, options: schemaOptions } : column
@@ -90,6 +113,9 @@ export function registryColumnsForSchema(
       label: field.label,
       width: field.type === 'long_text' ? 190 : field.type === 'string_array' ? 170 : 140,
       field,
+      ...(field.type === 'date' || field.type === 'datetime'
+        ? { filter: 'schema-date' as const }
+        : {}),
     })
   );
   const actions = system.find((column) => column.key === 'actions')!;

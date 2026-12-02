@@ -1,3 +1,7 @@
+import type { SequenceDataLayerProjectionProps } from './sequence-data-layer-props';
+import { comparisonTargetViewport } from '../comparison-projection-navigation';
+import type { ComparisonProjectionProps } from './comparison-projection-props';
+import type { ContactProjectionProps } from './contact-projection-props';
 import { toUserMessage } from '@waypoint/user-messages';
 import { assemblyContigNaming } from '../contig-name-map';
 import {
@@ -136,6 +140,7 @@ import { useLaneScreenBands } from './useLaneScreenBands';
 import { useBamTrackImport } from './useBamTrackImport';
 import {
   COMPILED_BROAD_ANNOTATION_INTERACTION_AUTHORITY_SNAPSHOT_V1,
+  COMPILED_BROAD_SURFACE_MAX_FINITE_LANE_LIMIT_V2,
   PREPACKED_TRANSCRIPT_FINE_PREWARM_MAX_SPAN_BP,
   resolveAnnotationTrackIdentity,
   type Assembly,
@@ -223,11 +228,9 @@ import {
   annotationPresentationSnapshotForMap as resolveAnnotationPresentationSnapshotForMap,
   annotationPresentationSourceIdentity as resolveAnnotationPresentationSourceIdentity,
   annotationResidentPagePublicationForMap as resolveAnnotationResidentPagePublicationForMap,
-  assemblyDisplayName,
   assemblyShellAnnotationSourcePlacementProvenance as resolveAssemblyShellAnnotationSourcePlacementProvenance,
   atomicAnnotationRasterRequest as resolveAtomicAnnotationRasterRequest,
   compiledBroadBootstrapTrackType as resolveCompiledBroadBootstrapTrackType,
-  compiledBroadMaxSupportedFiniteLaneLimit,
   compiledBroadOverviewTexture,
   compiledBroadOverviewTextureStatus,
   compiledBroadOwnsSceneViewport as resolveCompiledBroadOwnsSceneViewport,
@@ -239,19 +242,14 @@ import {
   createIndexedGenomeViewerInstanceId,
   descriptorAnnotationSourceIdentity,
   isActivePrepackedMrnaPresentation,
-  isCompiledBroadOwnedAssembly,
   isExactMrnaLayerContract,
   isIndexedGenomeAnnotationOwnerPending,
-  isIndexedGenomeAssemblyRoutingEnabled,
   isPendingAnnotationRasterReady,
-  laneAssemblyId as resolveLaneAssemblyId,
   livePresentedPrepackedOwnerMatch as resolveLivePresentedPrepackedOwnerMatch,
   nextRetainedAnnotationSourceIdentity,
-  overviewAnnotationAuthorityComplete as resolveOverviewAnnotationAuthorityComplete,
   pendingAnnotationMapperPolicyRequestId,
   pendingAnnotationMapperPolicyValue,
   pendingAnnotationRasterCommitted as resolvePendingAnnotationRasterCommitted,
-  pendingAnnotationTargetCache as resolvePendingAnnotationTargetCache,
   prepackedSceneEffectiveLayerTypes,
   presentationAnnotationMapperPolicy as resolvePresentationAnnotationMapperPolicy,
   presentationCacheForCompiledBroad as resolvePresentationCache,
@@ -267,9 +265,6 @@ import {
   sceneAnnotationViewportTileForAssembly,
   sceneAnnotationViewportTilesForAssembly,
   shouldClearCompatibilityProjection,
-  stickyActivatedTick,
-  stickyTrue,
-  suppliedOrLocalAnnotationMapperPolicy,
   type RetainedAssemblyAnnotationSourceIdentity,
 } from './indexed-genome-viewer-presentation';
 import { IndexedGenomeViewerSurface } from './IndexedGenomeViewerSurface';
@@ -371,7 +366,8 @@ function liveRendererMatchesPrepackedPresentation(
 
 const EMPTY_TRACK_LANES: ReadonlyArray<Lane> = [];
 
-interface IndexedGenomeViewerProps {
+interface IndexedGenomeViewerProps
+  extends ContactProjectionProps, ComparisonProjectionProps, SequenceDataLayerProjectionProps {
   laneOwnerId?: string;
   allowAutomaticSignalReadPileupViews?: boolean;
   onAddVariantTrackRequest?: (request: TrackAdmissionRequestV1) => Promise<void>;
@@ -681,6 +677,17 @@ interface SequenceWindowState {
 export function IndexedGenomeViewer({
   laneOwnerId = '__standalone-indexed-genome-viewer__',
   allowAutomaticSignalReadPileupViews = true,
+  dataLayerTracks,
+  dataLayerControls,
+  annotationColorsByIdentity,
+  missingAnnotationColor,
+  comparisonProjection,
+  comparisonCamera,
+  onComparisonCameraChange,
+  contactProjection,
+  contactCamera,
+  contactUnit,
+  onContactCameraChange,
   onAddVariantTrackRequest,
   onOpenMutationNavigator,
   manifest,
@@ -758,7 +765,7 @@ export function IndexedGenomeViewer({
   );
   const compiledBroadSurfaceRequirement = useMemo(
     () =>
-      rendererAssembly
+      rendererAssembly && !contactProjection && !comparisonProjection
         ? {
             identityKey: `indexed-full-assembly:${rendererAssembly.id}`,
             genomeLengthBp: rendererAssembly.totalLengthBp,
@@ -767,12 +774,9 @@ export function IndexedGenomeViewer({
             ),
           }
         : null,
-    [rendererAssembly]
+    [comparisonProjection, contactProjection, rendererAssembly]
   );
-  const compiledBroadOwnsAssembly = isCompiledBroadOwnedAssembly(
-    rendererAssembly,
-    compiledBroadSurfaceRequirement
-  );
+  const compiledBroadOwnsAssembly = Boolean(rendererAssembly && compiledBroadSurfaceRequirement);
   const annotationSourceScopeKey = useMemo(
     () => assemblyAnnotationSourceScopeKey(rendererAssembly, assemblySessionConfigs),
     [rendererAssembly, assemblySessionConfigs]
@@ -812,22 +816,19 @@ export function IndexedGenomeViewer({
   const [assemblyColdInteractionReady, setAssemblyColdInteractionReady] = useState<boolean>(false);
   const fullAssemblyInteractionReady = state.kind === 'ready';
 
-  const assemblyRoutingEnabled = isIndexedGenomeAssemblyRoutingEnabled(
-    rendererAssembly,
-    assemblySessionConfigs
+  const assemblyRoutingEnabled = Boolean(
+    rendererAssembly && assemblySessionConfigs && assemblySessionConfigs.length > 0
   );
   const [uncontrolledAnnotationMapperPolicy, setUncontrolledAnnotationMapperPolicy] =
     useState<IndexedGenomeAnnotationMapperPolicy>({
       isoformMode: 'canonical',
       laneLimit: DEFAULT_LANE_LIMIT,
     });
-  const suppliedAnnotationMapperPolicy = suppliedOrLocalAnnotationMapperPolicy(
-    controlledAnnotationMapperPolicy,
-    uncontrolledAnnotationMapperPolicy
-  );
-  const maxSupportedFiniteLaneLimit = compiledBroadMaxSupportedFiniteLaneLimit(
-    compiledBroadSurfaceRequirement
-  );
+  const suppliedAnnotationMapperPolicy =
+    controlledAnnotationMapperPolicy ?? uncontrolledAnnotationMapperPolicy;
+  const maxSupportedFiniteLaneLimit = compiledBroadSurfaceRequirement
+    ? COMPILED_BROAD_SURFACE_MAX_FINITE_LANE_LIMIT_V2
+    : null;
   const annotationMapperPolicy = useMemo(
     () =>
       clampAnnotationMapperPolicyToLaneCapability(
@@ -897,10 +898,9 @@ export function IndexedGenomeViewer({
     (_policy: IndexedGenomeAnnotationMapperPolicy) => prepackedAnnotationSceneCache,
     [prepackedAnnotationSceneCache]
   );
-  const pendingAnnotationTargetCache = resolvePendingAnnotationTargetCache(
-    pendingAnnotationMapperPolicy,
-    cacheForAnnotationPolicy
-  );
+  const pendingAnnotationTargetCache = pendingAnnotationMapperPolicy
+    ? cacheForAnnotationPolicy(pendingAnnotationMapperPolicy.policy)
+    : null;
   useEffect(() => {
     if (!pendingAnnotationMapperPolicy || !pendingAnnotationTargetCache) return;
     if (compiledBroadSurfaceRequirement) return;
@@ -1081,6 +1081,8 @@ export function IndexedGenomeViewer({
       setCompiledBroadRasterReadinessByTrack((previous) => {
         const current = previous[trackType];
         return current?.readiness === receipt.readiness &&
+          current.sourceAnnotationAliasesAvailable === receipt.sourceAnnotationAliasesAvailable &&
+          current.annotationSourceBinding === receipt.annotationSourceBinding &&
           current.targetIdentityKey === receipt.targetIdentityKey &&
           current.readinessTargetIdentityKey === receipt.readinessTargetIdentityKey &&
           current.readinessRendererMatchesCurrent === receipt.readinessRendererMatchesCurrent &&
@@ -1119,6 +1121,40 @@ export function IndexedGenomeViewer({
     },
     []
   );
+  const onAnnotationColorsSupportChange = dataLayerControls?.onAnnotationColorsSupportChange;
+  const annotationSourceBindings = useMemo(
+    () =>
+      rendererEffectiveVisibleLayerTypes.flatMap((trackType) => {
+        const receipt = compiledBroadRasterReadinessByTrack[trackType];
+        return receipt?.ownerReadinessScopeKey === compiledResidentOwnerReadinessScopeKey &&
+          receipt.annotationSourceBinding
+          ? [receipt.annotationSourceBinding]
+          : [];
+      }),
+    [
+      rendererEffectiveVisibleLayerKey,
+      compiledBroadRasterReadinessByTrack,
+      compiledResidentOwnerReadinessScopeKey,
+    ]
+  );
+  useEffect(() => {
+    const supported =
+      rendererEffectiveVisibleLayerTypes.length > 0 &&
+      rendererEffectiveVisibleLayerTypes.every((trackType) => {
+        const receipt = compiledBroadRasterReadinessByTrack[trackType];
+        return (
+          receipt?.sourceAnnotationAliasesAvailable === true &&
+          receipt.ownerReadinessScopeKey === compiledResidentOwnerReadinessScopeKey
+        );
+      });
+    onAnnotationColorsSupportChange?.(supported);
+    return () => onAnnotationColorsSupportChange?.(false);
+  }, [
+    onAnnotationColorsSupportChange,
+    rendererEffectiveVisibleLayerKey,
+    compiledBroadRasterReadinessByTrack,
+    compiledResidentOwnerReadinessScopeKey,
+  ]);
   const compiledBroadSelectedReadinessReceipts = rendererEffectiveVisibleLayerTypes.map(
     (trackType) => ({
       trackType,
@@ -1214,10 +1250,8 @@ export function IndexedGenomeViewer({
       }),
     [assemblyByChrom, assemblySessionConfigs]
   );
-  const overviewAnnotationAuthorityComplete = resolveOverviewAnnotationAuthorityComplete(
-    overviewFeaturesComplete,
-    assemblyColdInteractionReady
-  );
+  const overviewAnnotationAuthorityComplete =
+    overviewFeaturesComplete || assemblyColdInteractionReady;
   const {
     exactDetailCoverageByChrom: assemblyExactDetailCoverageByChrom,
     annotationPages: assemblyAnnotationPages,
@@ -1238,6 +1272,7 @@ export function IndexedGenomeViewer({
     laneLimit,
     glyphV2Enabled,
     annotationSearchFocusSource: assemblyAnnotationSearchFocusSource,
+    onTrackError: (kind, message) => onTrackErrorRef.current?.(kind, message),
   });
   const assemblyExactAnnotationCoverage = useMemo(() => {
     if (assemblyAnnotationPages.length > 0) {
@@ -1367,8 +1402,8 @@ export function IndexedGenomeViewer({
   const [committedAnnotationResidentPageCandidate, setCommittedAnnotationResidentPageCandidate] =
     useState<AnnotationResidentPagePublicationCandidate | undefined>(undefined);
   const hasBeenActiveRef = useRef(isActive);
-  hasBeenActiveRef.current = stickyTrue(hasBeenActiveRef.current, isActive);
-  const [activatedTick, setActivatedTick] = useState(stickyActivatedTick(hasBeenActiveRef.current));
+  hasBeenActiveRef.current = isActive ? true : hasBeenActiveRef.current;
+  const [activatedTick, setActivatedTick] = useState(hasBeenActiveRef.current ? 1 : 0);
   useEffect(() => {
     if (isActive && activatedTick === 0) setActivatedTick(1);
   }, [isActive, activatedTick]);
@@ -1393,7 +1428,12 @@ export function IndexedGenomeViewer({
       let preparedAny = false;
       let pendingOwnerCount = 0;
       do {
-        const result = renderer.preparePrepackedAnnotationFineViews(range.start, range.end);
+        const result = renderer.preparePrepackedAnnotationFineViews(
+          range.start,
+          range.end,
+          undefined,
+          deadlineMs
+        );
         preparedAny ||= result.preparedOwnerKey !== null;
         pendingOwnerCount = result.pendingOwnerCount;
       } while (pendingOwnerCount > 0 && performance.now() < deadlineMs);
@@ -1418,11 +1458,7 @@ export function IndexedGenomeViewer({
     setRendererGenomeCommitEpoch((previous) => previous + 1);
   }, []);
 
-  const laneAssemblyId = resolveLaneAssemblyId(
-    trackAssemblyId,
-    rendererAssembly?.id,
-    manifest.chrom
-  );
+  const laneAssemblyId = trackAssemblyId ?? rendererAssembly?.id ?? manifest.chrom;
   const trackAssemblyReferences = useMemo(() => {
     if (assemblyDefinition?.chromosomes.length) {
       return assemblyContigNaming(assemblyDefinition.chromosomes);
@@ -1438,11 +1474,8 @@ export function IndexedGenomeViewer({
     () => ({
       laneOwnerId,
       assemblyId: laneAssemblyId,
-      displayName: assemblyDisplayName(
-        assemblyDefinition?.displayName,
-        rendererAssembly?.displayName,
-        laneAssemblyId
-      ),
+      displayName:
+        assemblyDefinition?.displayName ?? rendererAssembly?.displayName ?? laneAssemblyId,
       references: trackAssemblyReferences,
     }),
     [
@@ -1769,8 +1802,11 @@ export function IndexedGenomeViewer({
     reconnectRemoteTrack: bamImport.reconnectRemoteTrack,
   });
   useIndexedLaneContractTracks({
+    supplementalTracks: dataLayerTracks,
+    onTrackSelection: onSelectionChange,
     webglRef,
     rendererReadyEpoch,
+    isActive,
     rendererAssembly,
     manifestChrom: manifest.chrom,
     manifestChromLength: length,
@@ -1866,7 +1902,10 @@ export function IndexedGenomeViewer({
   }, [canvasHostEl]);
   const sceneViewportPublicationKeyRef = useRef<string | null>(null);
   const lastViewportCenterRef = useRef<number | null>(null);
-  const lastCommittedTargetViewportIdRef = useRef<number | null>(null);
+  const lastCommittedTargetViewportRef = useRef<{
+    id: number;
+    rendererReadyEpoch: number;
+  } | null>(null);
   const pendingTargetPresentationRef = useRef<{
     renderer: NonNullable<ReturnType<IndexedGenomeTileNativeMapHandle['getLinearRenderer']>>;
     sessionId: string | undefined;
@@ -1970,7 +2009,9 @@ export function IndexedGenomeViewer({
       chrom: manifest.chrom,
       sessionReady: Boolean(sessionId),
     });
-    const alreadyPresented = coordinateGenomeEverReadyChromRef.current === manifest.chrom;
+    const coordinateGenomeIdentityKey = `${sessionId ?? ''}\u0000${sourceFingerprintForManifest(manifest)}\u0000${manifest.chrom}`;
+    const alreadyPresented =
+      coordinateGenomeEverReadyChromRef.current === coordinateGenomeIdentityKey;
     if (!alreadyPresented) {
       setState({ kind: 'loading', message: `Loading ${manifest.chrom}…` });
     }
@@ -2026,7 +2067,7 @@ export function IndexedGenomeViewer({
           if ((options.notifyReady ?? true) && !committedFirstTile) {
             committedFirstTile = true;
             coordinateGenomeReadyRef.current = true;
-            coordinateGenomeEverReadyChromRef.current = manifest.chrom;
+            coordinateGenomeEverReadyChromRef.current = coordinateGenomeIdentityKey;
             onLoadPhaseRef.current?.('ready');
           }
         };
@@ -2113,7 +2154,7 @@ export function IndexedGenomeViewer({
       } catch (err) {
         if (cancelled) return;
         const message = err instanceof Error ? err.message : 'Failed to load indexed genome.';
-        if (coordinateGenomeEverReadyChromRef.current === manifest.chrom) {
+        if (coordinateGenomeEverReadyChromRef.current === coordinateGenomeIdentityKey) {
           onTrackErrorRef.current?.('annotation', message);
           coordinateGenomeReadyRef.current = true;
           onLoadPhaseRef.current?.('ready');
@@ -2127,12 +2168,17 @@ export function IndexedGenomeViewer({
     return () => {
       cancelled = true;
       fetchTokenRef.current += 1;
-      cameraTiles.annotationTileTokenRef.current += 1;
+      const activeAnnotationRequestId =
+        cameraTiles.annotationTileSemaphoreRef.current.active?.requestId;
+      const pendingAnnotationRequestId = cameraTiles.annotationTilePendingRef.current?.requestId;
       cameraTiles.reset();
       pendingAnnotationResidentPageCandidateRef.current = null;
       cancelGenomeRequest(sessionId, summaryTilePendingRequestRef.current);
       cancelGenomeRequest(sessionId, sequenceWindowPendingRef.current?.requestId);
-      cancelGenomeRequest(sessionId, cameraTiles.annotationTilePendingRef.current?.requestId);
+      cancelGenomeRequest(sessionId, activeAnnotationRequestId);
+      if (pendingAnnotationRequestId && pendingAnnotationRequestId !== activeAnnotationRequestId) {
+        cancelGenomeRequest(sessionId, pendingAnnotationRequestId);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manifest, sessionId, length, activatedTick, rendererAssembly]);
@@ -2327,7 +2373,12 @@ export function IndexedGenomeViewer({
     if (state.kind !== 'ready' || !fullAssemblyInteractionReady || !targetViewport) {
       return;
     }
-    if (lastCommittedTargetViewportIdRef.current === targetViewport.id) return;
+    if (
+      lastCommittedTargetViewportRef.current?.id === targetViewport.id &&
+      lastCommittedTargetViewportRef.current.rendererReadyEpoch === rendererReadyEpoch
+    ) {
+      return;
+    }
     const handle = webglRef.current;
     if (!handle || length <= 0) return;
     const start = Math.max(0, Math.min(length - 1, targetViewport.start));
@@ -2339,7 +2390,10 @@ export function IndexedGenomeViewer({
       ? { renderer, sessionId, id: targetViewport.id, ...committed }
       : null;
     const centerBp = (committed.start + committed.end) / 2;
-    lastCommittedTargetViewportIdRef.current = targetViewport.id;
+    lastCommittedTargetViewportRef.current = {
+      id: targetViewport.id,
+      rendererReadyEpoch,
+    };
     lastViewportCenterRef.current = centerBp;
     onTargetViewportCommittedRef.current?.({ id: targetViewport.id, ...committed });
     recordIndexedGenomeViewerEvent(debugInstanceIdRef.current, 'external-viewport-commit', {
@@ -2440,19 +2494,53 @@ export function IndexedGenomeViewer({
     stableSourceIdentity: stableAnnotationSourceIdentity,
     sourceScopeKey: annotationSourceScopeKey,
   });
-  const compiledBroadTrackMountStateRef = useRef<{
+  const [retainedCompiledBroadTrackMountState, setRetainedCompiledBroadTrackMountState] = useState<{
     scopeKey: string;
     trackTypes: Set<string>;
-  }>({ scopeKey: compiledBroadTrackMountScopeKey, trackTypes: new Set<string>() });
-  compiledBroadTrackMountStateRef.current = retainCompiledBroadTrackMountTypes(
-    compiledBroadTrackMountStateRef.current,
+  }>(() =>
+    retainCompiledBroadTrackMountTypes(
+      { scopeKey: compiledBroadTrackMountScopeKey, trackTypes: new Set<string>() },
+      compiledBroadTrackMountScopeKey,
+      rendererEffectiveVisibleLayerTypes,
+      compiledBroadBootstrapTrackType
+    )
+  );
+  const compiledBroadTrackMountState = useMemo(
+    () =>
+      retainCompiledBroadTrackMountTypes(
+        retainedCompiledBroadTrackMountState,
+        compiledBroadTrackMountScopeKey,
+        rendererEffectiveVisibleLayerTypes,
+        compiledBroadBootstrapTrackType
+      ),
+    [
+      compiledBroadBootstrapTrackType,
+      compiledBroadTrackMountScopeKey,
+      rendererEffectiveVisibleLayerTypes,
+      retainedCompiledBroadTrackMountState,
+    ]
+  );
+  useEffect(() => {
+    setRetainedCompiledBroadTrackMountState((previous) =>
+      retainCompiledBroadTrackMountTypes(
+        previous,
+        compiledBroadTrackMountScopeKey,
+        rendererEffectiveVisibleLayerTypes,
+        compiledBroadBootstrapTrackType
+      )
+    );
+  }, [
+    compiledBroadBootstrapTrackType,
     compiledBroadTrackMountScopeKey,
     rendererEffectiveVisibleLayerTypes,
-    compiledBroadBootstrapTrackType
+  ]);
+  const mountedCompiledBroadTrackTypes = useMemo(
+    () =>
+      [...compiledBroadTrackMountState.trackTypes].sort((left, right) =>
+        left.localeCompare(right)
+      ),
+    [compiledBroadTrackMountState.trackTypes]
   );
-  const mountedCompiledBroadTrackTypes = [
-    ...compiledBroadTrackMountStateRef.current.trackTypes,
-  ].sort((left, right) => left.localeCompare(right));
   const annotationPyramidAvailableTypes = useAnnotationPyramidInventory({
     seedProduct: prepackedAnnotationSceneCache.descriptor?.request ?? null,
     requestKey: prepackedAnnotationSceneCache.descriptor?.runtimeCacheKey ?? null,
@@ -2807,9 +2895,9 @@ export function IndexedGenomeViewer({
           ])
         : null;
     const target = window as Window & {
-      __dna708FullAssemblyInteractionReadiness?: Record<string, unknown>;
+      __dnaforgeFullAssemblyInteractionReadiness?: Record<string, unknown>;
     };
-    const previous = target.__dna708FullAssemblyInteractionReadiness;
+    const previous = target.__dnaforgeFullAssemblyInteractionReadiness;
     const sameKey =
       previous?.runGeneration === debugInstanceIdRef.current &&
       previous?.authorityKind === authorityKind &&
@@ -2818,7 +2906,7 @@ export function IndexedGenomeViewer({
       previous?.webglInstanceCreatedAt === (activeOwnerOracle?.instanceCreatedAt ?? null) &&
       previous?.coverageKey === coverage.key;
     const now = performance.now();
-    target.__dna708FullAssemblyInteractionReadiness = {
+    target.__dnaforgeFullAssemblyInteractionReadiness = {
       runGeneration: debugInstanceIdRef.current,
       authorityKind,
       authorityKey,
@@ -2866,13 +2954,13 @@ export function IndexedGenomeViewer({
     () => () => {
       if (typeof window === 'undefined' || !shouldEnableTestBridge(import.meta.env)) return;
       const target = window as Window & {
-        __dna708FullAssemblyInteractionReadiness?: { runGeneration?: unknown };
+        __dnaforgeFullAssemblyInteractionReadiness?: { runGeneration?: unknown };
       };
       if (
-        target.__dna708FullAssemblyInteractionReadiness?.runGeneration ===
+        target.__dnaforgeFullAssemblyInteractionReadiness?.runGeneration ===
         debugInstanceIdRef.current
       ) {
-        delete target.__dna708FullAssemblyInteractionReadiness;
+        delete target.__dnaforgeFullAssemblyInteractionReadiness;
       }
     },
     []
@@ -2880,9 +2968,11 @@ export function IndexedGenomeViewer({
 
   const [compatibilityProjection, setCompatibilityProjection] =
     useState<IndexedGenomeCompatibilityProjection | null>(null);
-  if (shouldClearCompatibilityProjection(compiledBroadOwnsAssembly, compatibilityProjection)) {
-    setCompatibilityProjection(null);
-  }
+  useEffect(() => {
+    if (shouldClearCompatibilityProjection(compiledBroadOwnsAssembly, compatibilityProjection)) {
+      setCompatibilityProjection(null);
+    }
+  }, [compiledBroadOwnsAssembly, compatibilityProjection]);
   const handleCompatibilityProjectionChange = useCallback(
     (next: IndexedGenomeCompatibilityProjection) => {
       setCompatibilityProjection((previous) => (previous === next ? previous : next));
@@ -2981,19 +3071,30 @@ export function IndexedGenomeViewer({
     onAnnotationIndexBuilt?.(annotationIndex);
   }, [annotationIndex, onAnnotationIndexBuilt]);
 
-  const lastCommittedSearchHighlightIdRef = useRef<number | null>(null);
+  const lastCommittedSearchHighlightRef = useRef<{
+    id: number;
+    rendererReadyEpoch: number;
+  } | null>(null);
   useEffect(() => {
     if (state.kind !== 'ready') return;
     const handle = webglRef.current;
     if (!handle) return;
     if (!searchHighlight) {
-      lastCommittedSearchHighlightIdRef.current = null;
+      lastCommittedSearchHighlightRef.current = null;
       handle.setSelection?.(null, null);
       handle.setProteinSearchHighlightRanges?.(null);
       return;
     }
-    if (lastCommittedSearchHighlightIdRef.current === searchHighlight.id) return;
-    lastCommittedSearchHighlightIdRef.current = searchHighlight.id;
+    if (
+      lastCommittedSearchHighlightRef.current?.id === searchHighlight.id &&
+      lastCommittedSearchHighlightRef.current.rendererReadyEpoch === rendererReadyEpoch
+    ) {
+      return;
+    }
+    lastCommittedSearchHighlightRef.current = {
+      id: searchHighlight.id,
+      rendererReadyEpoch,
+    };
     const start = Math.max(0, Math.min(length, Math.floor(searchHighlight.start)));
     const end = Math.max(start + 1, Math.min(length, Math.ceil(searchHighlight.end)));
     const proteinSegments = searchHighlight.proteinSegments
@@ -3010,7 +3111,7 @@ export function IndexedGenomeViewer({
       handle.setProteinSearchHighlightRanges?.(null);
       handle.setSelection?.(start, end - 1);
     }
-  }, [searchHighlight, state.kind, length]);
+  }, [searchHighlight, state.kind, length, rendererReadyEpoch]);
 
   const availableTypes = useMemo(() => {
     if (rendererAssembly && assemblyAnnotationTrackTypes !== undefined) {
@@ -3507,14 +3608,42 @@ export function IndexedGenomeViewer({
 
   return (
     <IndexedGenomeViewerSurface
+      dataLayerControls={dataLayerControls}
+      annotationColorsByIdentity={annotationColorsByIdentity}
+      annotationSourceBindings={annotationSourceBindings}
+      missingAnnotationColor={missingAnnotationColor}
       compiledBroadOwnsAssembly={compiledBroadOwnsAssembly}
       state={state}
+      comparisonProjection={comparisonProjection}
+      comparisonCamera={comparisonCamera}
+      onComparisonCameraChange={(camera, reason) => {
+        onComparisonCameraChange?.(camera, reason);
+        if (!comparisonProjection) return;
+        const range = comparisonTargetViewport(comparisonProjection, camera);
+        if (range) handleCameraChange((range.start + range.end) / 2, reason, undefined, range);
+      }}
+      contactProjection={contactProjection}
+      contactCamera={contactCamera}
+      contactUnit={contactUnit}
+      onContactCameraChange={(camera, reason) => {
+        onContactCameraChange?.(camera, reason);
+        const range = { start: camera.xStart, end: camera.xEnd };
+        const zoom = contactProjection
+          ? contactProjection.xReference.length / (camera.xEnd - camera.xStart)
+          : undefined;
+        handleCameraChange((camera.xStart + camera.xEnd) / 2, reason, zoom, range);
+      }}
       manifest={manifest}
       sessionId={sessionId}
       length={length}
       height={height}
-      hasDataTracks={activeStressDatasets.length > 0}
+      hasDataTracks={
+        activeStressDatasets.length > 0 ||
+        (dataLayerTracks?.length ?? 0) > 0 ||
+        Boolean(contactProjection || comparisonProjection)
+      }
       hasQuantitativeTracks={allTrackLanes.some((lane) => isQuantitativeDataset(lane.dataset))}
+      hasPileupTracks={allTrackLanes.some((lane) => lane.visible && lane.dataset.kind === 'pileup')}
       containerWidth={containerWidth}
       glyphV2Enabled={glyphV2Enabled}
       rendererAssembly={rendererAssembly}

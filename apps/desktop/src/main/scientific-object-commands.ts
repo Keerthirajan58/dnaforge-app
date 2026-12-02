@@ -1,3 +1,4 @@
+import type { NativeWorkTaskFile } from './work-task-preparation';
 import type Database from 'better-sqlite3';
 import type {
   ScientificSubmissionReceipt,
@@ -14,7 +15,7 @@ import {
 import { createScientificReader } from '@waypoint/scientific-objects';
 import { workspaceScopeKey } from '../shared/workspace-scoped-identity';
 import { ScientificObjectStore } from './scientific-object-store';
-import { scientificNativeCodecs } from './scientific-native-codecs';
+import { scientificNativeCodecs } from '@waypoint/scientific-artifacts/native-codecs';
 import { submitScientificWorkspace } from './scientific-workspace-service';
 
 import { scientificCopyResourceId } from './scientific-resource-operations';
@@ -64,6 +65,8 @@ export async function submitScientificObjectInMain(
     mutationLease?: () => void;
     databaseFence?: () => void;
     beforeAccept?: () => void;
+    workTaskCommand?: boolean;
+    workTaskSuccessor?: NativeWorkTaskFile;
   } = {}
 ): Promise<ScientificWorkspaceSubmitResult> {
   if (db.inTransaction)
@@ -88,6 +91,9 @@ export async function submitScientificObjectInMain(
     db,
     workspaceId,
     request: input.request,
+    ...(options.workTaskCommand
+      ? { workTaskCommand: true, workTaskSuccessor: options.workTaskSuccessor }
+      : {}),
     ...(options.renderer ? { renderer: options.renderer } : {}),
     ...(options.mutationLease ? { mutationLease: options.mutationLease } : {}),
     ...(options.databaseFence ? { databaseFence: options.databaseFence } : {}),

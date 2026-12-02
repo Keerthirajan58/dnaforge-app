@@ -1,6 +1,10 @@
 import { toUserMessage } from '@waypoint/user-messages';
 import { useEffect, useRef, useState } from 'react';
 import { CheckIcon, SpinnerIcon } from '../../components/icons/glyphs';
+import {
+  doesLinkedItemRecoveryBlockUnlock,
+  isActiveLinkedItemRecoveryState,
+} from '../../shared/benchling-migration';
 import type {
   BenchlingMigrationCreatedObjectView,
   BenchlingMigrationLinkedItemRecoveryLocationKind,
@@ -48,12 +52,7 @@ export function ValidationStep({
   ) => Promise<unknown> | void;
 }) {
   const linkedItemRecoveryState = run.linkedItemRecovery?.state;
-  const recoveryBlocksUnlock =
-    linkedItemRecoveryState === 'copying' ||
-    linkedItemRecoveryState === 'parsing' ||
-    linkedItemRecoveryState === 'reconciling' ||
-    linkedItemRecoveryState === 'validating' ||
-    linkedItemRecoveryState === 'failed';
+  const recoveryBlocksUnlock = doesLinkedItemRecoveryBlockUnlock(linkedItemRecoveryState);
   const initialLinkedItemAttemptCount =
     report?.version === 2 ? (report.linkedItemRecovery?.evidence.attempts.length ?? 0) : 0;
   const [showLinkedItemRecovery, setShowLinkedItemRecovery] = useState(
@@ -160,11 +159,8 @@ export function ValidationStep({
       ? latestLinkedItemAttempt
       : null;
   const linkedItemImportIsActive =
-    run.linkedItemRecovery !== null &&
-    run.linkedItemRecovery !== undefined &&
-    run.linkedItemRecovery.mode !== 'workspace_append' &&
-    run.linkedItemRecovery.state !== 'completed' &&
-    run.linkedItemRecovery.state !== 'failed';
+    run.linkedItemRecovery?.mode !== 'workspace_append' &&
+    isActiveLinkedItemRecoveryState(run.linkedItemRecovery?.state);
 
   if (completedLinkedItemAttempt) {
     return (
@@ -196,7 +192,7 @@ export function ValidationStep({
         <button
           type="button"
           onClick={onViewMigrationDetails}
-          className="rounded px-1 py-1 text-xs font-medium text-fg-muted hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          className="rounded px-1 py-1 text-xs font-medium text-fg-muted wp-interactive "
         >
           Back to migration history
         </button>
@@ -1079,7 +1075,7 @@ function ImportReceiptCard({
       </dl>
       {retained > 0 && conflictResolution?.policy !== 'use_incoming' ? (
         <details className="mt-3" data-testid="benchling-migration-import-receipt-retained">
-          <summary className="cursor-pointer text-xs font-medium text-fg-muted hover:text-fg">
+          <summary className="cursor-pointer text-xs font-medium text-fg-muted wp-interactive">
             Which existing versions were kept
           </summary>
           <ul className="mt-2 space-y-1">

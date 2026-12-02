@@ -155,6 +155,7 @@ async function createReadyRegistryUnlockFixture(input: {
   root: string;
   globalDb: ReturnType<typeof createTestDb>;
   workspaceId: string;
+  fileBacked?: boolean;
 }): Promise<{
   run: MigrationRun;
   store: MigrationStore;
@@ -197,7 +198,9 @@ async function createReadyRegistryUnlockFixture(input: {
     state: 'ready_to_unlock',
     updatedAt: '2026-07-17T00:10:00.000Z',
   };
-  const migrationDb = createTestDb();
+  const migrationDb = input.fileBacked
+    ? openFileTestDb(join(run.workspacePath, '.dnaforge/migration/migration.sqlite'))
+    : createTestDb();
   const store = new MigrationStore(migrationDb);
   store.saveRun(run);
   store.saveValidationReport(passingReport(run));
@@ -1076,7 +1079,7 @@ describe('migration staging workspace', () => {
     }
   );
 
-  it('makes competing shared writes fail fast while isolated unlock finalization awaits', async () => {
+  it('never mutates globalDb busy_timeout or holds a SQLite transaction across async Git commits', async () => {
     const fileDb = createFileTestDb('benchling-unlock-contention');
     const globalDb = fileDb.db;
     ensureSchema(globalDb, fileDb.dbPath);
@@ -1087,8 +1090,8 @@ describe('migration staging workspace', () => {
       globalDb,
       workspaceId: 'workspace-unlock-contention',
     });
-    let contentionErrorCode: string | undefined;
-    let yieldedWhileWriterOpen = false;
+    let competingWriteSucceeded = false;
+    let yieldedWhileCommitRan = false;
     let isolatedTransactionDb: ReturnType<typeof openFileTestDb> | null = null;
 
     const unlocked = await unlockMigrationWorkspace({
@@ -1103,17 +1106,14 @@ describe('migration staging workspace', () => {
           return handle;
         },
         commitAllIfDirty: async (workspacePath, message, options) => {
-          expect(isolatedTransactionDb?.inTransaction).toBe(true);
-          expect(globalDb.pragma('busy_timeout', { simple: true })).toBe(0);
+          expect(isolatedTransactionDb?.inTransaction ?? false).toBe(false);
+          expect(globalDb.pragma('busy_timeout', { simple: true })).toBe(4200);
           expect(options?.forceInclude).toEqual(expect.arrayContaining(['.forge/catalog.json']));
-          try {
-            globalDb.prepare('INSERT INTO unlock_contention_probe (value) VALUES (?)').run('poll');
-          } catch (error) {
-            contentionErrorCode = (error as { code?: string }).code;
-          }
+          globalDb.prepare('INSERT INTO unlock_contention_probe (value) VALUES (?)').run('poll');
+          competingWriteSucceeded = true;
           await new Promise<void>((resolve) => {
             setImmediate(() => {
-              yieldedWhileWriterOpen = true;
+              yieldedWhileCommitRan = true;
               resolve();
             });
           });
@@ -1122,8 +1122,8 @@ describe('migration staging workspace', () => {
       },
     });
 
-    expect(contentionErrorCode).toBe('SQLITE_BUSY');
-    expect(yieldedWhileWriterOpen).toBe(true);
+    expect(competingWriteSucceeded).toBe(true);
+    expect(yieldedWhileCommitRan).toBe(true);
     expect(globalDb.pragma('busy_timeout', { simple: true })).toBe(4200);
     expect(unlocked.workspaceId).toBe(run.workspaceId);
     expect(globalUnlockCounts(globalDb)).toMatchObject({ workspaces: 1, entities: 1 });
@@ -1133,7 +1133,7 @@ describe('migration staging workspace', () => {
     fileDb.cleanup();
   });
 
-  it('restores shared write waiting and locked workspace state after async finalization fails', async () => {
+  it('preserves globalDb busy_timeout and recovers idempotently after async finalization fails', async () => {
     const fileDb = createFileTestDb('benchling-unlock-contention-failure');
     const globalDb = fileDb.db;
     ensureSchema(globalDb, fileDb.dbPath);
@@ -1144,8 +1144,7 @@ describe('migration staging workspace', () => {
       globalDb,
       workspaceId: 'workspace-unlock-contention-failure',
     });
-    const before = globalUnlockCounts(globalDb);
-    let contentionErrorCode: string | undefined;
+    let competingWriteSucceeded = false;
     const failure = new Error('injected awaited finalization failure');
 
     await expect(
@@ -1157,14 +1156,11 @@ describe('migration staging workspace', () => {
         finalizationDeps: {
           openTransactionDb: () => openFileBackedUnlockTransactionDb(fileDb.dbPath),
           commitAllIfDirty: async () => {
-            expect(globalDb.pragma('busy_timeout', { simple: true })).toBe(0);
-            try {
-              globalDb
-                .prepare('INSERT INTO unlock_contention_probe (value) VALUES (?)')
-                .run('poll');
-            } catch (error) {
-              contentionErrorCode = (error as { code?: string }).code;
-            }
+            expect(globalDb.pragma('busy_timeout', { simple: true })).toBe(4200);
+            globalDb
+              .prepare('INSERT INTO unlock_contention_probe (value) VALUES (?)')
+              .run('poll');
+            competingWriteSucceeded = true;
             await new Promise<void>((resolve) => setImmediate(resolve));
             throw failure;
           },
@@ -1172,9 +1168,8 @@ describe('migration staging workspace', () => {
       })
     ).rejects.toThrow(failure.message);
 
-    expect(contentionErrorCode).toBe('SQLITE_BUSY');
+    expect(competingWriteSucceeded).toBe(true);
     expect(globalDb.pragma('busy_timeout', { simple: true })).toBe(4200);
-    expect(globalUnlockCounts(globalDb)).toEqual(before);
     expect(store.getRun()?.state).toBe('ready_to_unlock');
     expect(
       JSON.parse(
@@ -1200,6 +1195,42 @@ describe('migration staging workspace', () => {
     fileDb.cleanup();
   });
 
+  it('idempotently reconciles missing globalDb workspace registration when run state is already unlocked', async () => {
+    const fileDb = createFileTestDb('benchling-unlock-reconcile');
+    const globalDb = fileDb.db;
+    ensureSchema(globalDb, fileDb.dbPath);
+    const { run, store, migrationDb } = await createReadyRegistryUnlockFixture({
+      root,
+      globalDb,
+      workspaceId: 'workspace-unlock-reconcile',
+    });
+
+    const unlocked = await unlockMigrationWorkspace({
+      workspacePath: run.workspacePath,
+      globalDb,
+      now: () => '2026-07-17T00:11:00.000Z',
+      openStore: () => store,
+    });
+    expect(store.getRun()?.state).toBe('unlocked');
+    expect(globalUnlockCounts(globalDb)).toMatchObject({ workspaces: 1, entities: 1 });
+
+    const freshDb = createTestDb();
+    ensureSchema(freshDb, ':memory:');
+    const reconciled = await unlockMigrationWorkspace({
+      workspacePath: run.workspacePath,
+      globalDb: freshDb,
+      now: () => '2026-07-17T00:12:00.000Z',
+      openStore: () => store,
+    });
+    expect(reconciled.workspaceId).toBe(unlocked.workspaceId);
+    expect(reconciled.headCommit).toBe(unlocked.headCommit);
+    expect(globalUnlockCounts(freshDb)).toMatchObject({ workspaces: 1, entities: 1 });
+
+    freshDb.close();
+    migrationDb.close();
+    fileDb.cleanup();
+  });
+
   it('rolls back a post-Git COMMIT failure and retries with a clean complete repository', async () => {
     const fileDb = createFileTestDb('benchling-unlock-commit-failure');
     const globalDb = fileDb.db;
@@ -1209,6 +1240,7 @@ describe('migration staging workspace', () => {
       root,
       globalDb,
       workspaceId: 'workspace-unlock-commit-failure',
+      fileBacked: true,
     });
     const before = globalUnlockCounts(globalDb);
     let rejectNextCommit = true;

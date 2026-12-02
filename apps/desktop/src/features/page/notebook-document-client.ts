@@ -1,8 +1,11 @@
+import { notebookTableData } from '../../shared/table-document-reference';
+import { TABLE_NOTEBOOK_BLOCK } from '../../shared/table-notebook-contract';
+import { mergeTableDataPatch } from '../../shared/notebook-model/table/utils/merge-table-data';
 import { userMessage, userMessageWithValues, userMessageValue } from '@waypoint/user-messages';
 import { Extension, type Editor, type JSONContent } from '@tiptap/core';
 import type { Transaction } from '@tiptap/pm/state';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
-import { undo as undoPM, redo as redoPM } from '@tiptap/pm/history';
+import { undo as undoPM, redo as redoPM, closeHistory } from '@tiptap/pm/history';
 import { platform } from '../../platform';
 import type { FileDocumentFlushPurpose } from '../../shared/file-document-client-sync';
 import type {
@@ -14,11 +17,14 @@ import { canonicalNotebookJson } from '../../db/notebook-markdown-codec';
 import {
   registerNativeDocumentClientFlush,
   waitForNativeFileDocumentReadiness,
-} from '../workspace/public/file-document-client';
-import { readAllUnsavedDrafts, deleteUnsavedDraft } from '../../shared/unsaved-draft-recovery';
+} from '../workspace/file-document-client';
+import { readAllUnsavedDrafts, deleteUnsavedDraft } from '../../lib/unsaved-draft-recovery';
 import { useToastStore } from '../../stores/toast-store';
 import { NotebookDocumentModel } from './notebook-document-model';
-import { projectNotebookDocumentSnapshot } from './notebook-document-projection';
+import {
+  projectNotebookDocumentSnapshot,
+  subscribeNotebookDocumentEviction,
+} from './notebook-document-projection';
 import {
   captureNativeTableNotebookSave,
   confirmNativeTableNotebookSave,
@@ -48,8 +54,21 @@ function sameNotebookPositions(before: ProseMirrorNode, after: ProseMirrorNode):
   return true;
 }
 let subscribed = false;
+export function evictNativeNotebookDocumentClient(
+  pageId: string,
+  expected?: NativeNotebookDocumentClient
+): void {
+  const existing = clients.get(pageId);
+  if (!existing) return;
+  if (expected && existing !== expected) return;
+  clients.delete(pageId);
+}
 export function getNativeNotebookDocumentClient(pageId: string): NativeNotebookDocumentClient {
   let client = clients.get(pageId);
+  if (client && client.error && !client.hasAttachedEditors && !client.saving && !client.hasPending) {
+    clients.delete(pageId);
+    client = undefined;
+  }
   if (!client) {
     client = new NativeNotebookDocumentClient(pageId);
     clients.set(pageId, client);
@@ -58,13 +77,17 @@ export function getNativeNotebookDocumentClient(pageId: string): NativeNotebookD
     platform().notebook.onChanged((snapshot) =>
       clients.get(snapshot.documentId)?.observe(snapshot)
     );
+    subscribeNotebookDocumentEviction((pageIds) => {
+      for (const id of pageIds) clients.delete(id);
+    });
     registerNativeDocumentClientFlush(flushNativeNotebookDocumentClients);
     subscribed = true;
   }
   return client;
 }
 export function ownsNativeNotebookPage(pageId: string): boolean {
-  return clients.get(pageId)?.ready === true;
+  const client = clients.get(pageId);
+  return client !== undefined && client.ready && !client.error;
 }
 export async function flushNativeNotebookDocumentClients(
   purpose: FileDocumentFlushPurpose = 'synchronize'
@@ -123,6 +146,7 @@ export class NativeNotebookDocumentClient {
   error: string | null = null;
   databaseOnly = false;
   lastCommandError: unknown = null;
+  lastSaveSuperseded = false;
   private tail: Promise<unknown> = Promise.resolve();
   private loading: Promise<void> | undefined;
   private pending = 0;
@@ -130,8 +154,10 @@ export class NativeNotebookDocumentClient {
   private inputVersion = 0;
   private tableSave: NativeTableNotebookSave | null = null;
   private notebookContent: JSONContent | null = null;
+  private projectedContent: JSONContent | null = null;
   private readonly capturedSaves = new Map<number, Promise<boolean>>();
   private listeners = new Set<() => void>();
+  private notificationVersion = 0;
   private readonly editors = new Set<Editor>();
   private applying = false;
   private acknowledgedCapture: {
@@ -140,6 +166,13 @@ export class NativeNotebookDocumentClient {
     nativeAfter: ProseMirrorNode;
   } | null = null;
   constructor(readonly pageId: string) {}
+  readonly readRevision = (): number => this.inputVersion;
+  get content(): JSONContent | null {
+    return this.projectedContent ?? this.snapshot?.copy.content ?? null;
+  }
+  get viewRevision(): number {
+    return this.notificationVersion;
+  }
   get nativeDocumentId(): string {
     return this.snapshot?.documentId ?? this.pageId;
   }
@@ -148,6 +181,9 @@ export class NativeNotebookDocumentClient {
   }
   get hasPending(): boolean {
     return this.pending > 0;
+  }
+  get hasAttachedEditors(): boolean {
+    return this.editors.size > 0;
   }
   get saving(): boolean {
     return this.saves > 0 || Boolean(this.snapshot?.saving);
@@ -162,14 +198,38 @@ export class NativeNotebookDocumentClient {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+      if (
+        this.editors.size === 0 &&
+        this.listeners.size === 0 &&
+        !this.dirty &&
+        !this.saving &&
+        !this.hasPending
+      ) {
+        evictNativeNotebookDocumentClient(this.pageId, this);
+      }
     };
   };
   private notify(): void {
-    for (const listener of this.listeners) listener();
+    this.notificationVersion++;
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch (error) {
+        try {
+          console.error(
+            '[NativeNotebookDocumentClient] Observer notification failed:',
+            { documentId: this.nativeDocumentId, path: this.snapshot?.path },
+            error
+          );
+        } catch {}
+      }
+    }
   }
   async initialize(beforeLoad?: Promise<unknown>): Promise<void> {
     if (this.loading) return this.loading;
-    this.loading = (async () => {
+    this.error = null;
+    this.databaseOnly = false;
+    const run = (async () => {
       await beforeLoad;
       await waitForNativeFileDocumentReadiness();
       this.observe(
@@ -184,9 +244,11 @@ export class NativeNotebookDocumentClient {
         error instanceof Error ? error.message : String(error)
       );
       this.fail(error);
+      if (this.loading === run) this.loading = undefined;
       throw error;
     });
-    return this.loading;
+    this.loading = run;
+    return run;
   }
   observe(snapshot: NotebookDocumentSnapshot): void {
     if (snapshot.documentId !== this.pageId) return;
@@ -204,7 +266,10 @@ export class NativeNotebookDocumentClient {
       }
     }
     this.snapshot = snapshot;
-    if (!this.pending && !this.error) this.project();
+    if (!this.pending && !this.error) {
+      this.projectedContent = snapshot.copy.content;
+      this.project();
+    }
     this.notify();
   }
   attach(editor: Editor): () => void {
@@ -214,6 +279,9 @@ export class NativeNotebookDocumentClient {
     return () => {
       this.editors.delete(editor);
       void this.flush().catch(() => {});
+      if (this.editors.size === 0 && this.error && !this.saving && !this.hasPending) {
+        evictNativeNotebookDocumentClient(this.pageId, this);
+      }
     };
   }
   capture(transaction: Transaction, content?: JSONContent): void {
@@ -227,6 +295,7 @@ export class NativeNotebookDocumentClient {
     this.inputVersion++;
     this.tableSave = content ? captureNativeTableNotebookSave(this.pageId, content) : null;
     this.notebookContent = content ?? null;
+    this.projectedContent = content ?? transaction.doc.toJSON();
     this.pending++;
     this.notify();
     const work = this.tail
@@ -269,11 +338,38 @@ export class NativeNotebookDocumentClient {
       })
       .finally(() => {
         this.pending--;
-        if (!this.pending && !this.error) this.project();
+        if (!this.pending && !this.error) {
+          this.projectedContent = this.snapshot?.copy.content ?? null;
+          this.project();
+        }
         this.notify();
       });
-    this.tail = work;
-    void work.catch(() => {});
+    this.tail = work.catch(() => {});
+  }
+  updateTable(blockId: string, patch: Record<string, unknown>): void {
+    if (!this.snapshot || this.error || this.snapshot.readOnly || this.snapshot.recovery)
+      throw new Error(this.error ?? 'The native notebook working copy is not ready for editing.');
+    const content = this.content;
+    if (!content) throw new Error('The native notebook working copy is unavailable.');
+    const data = mergeTableDataPatch(notebookTableData(content, blockId), patch);
+    const validated = TABLE_NOTEBOOK_BLOCK.parseData(data);
+    if (!validated.ok) throw new Error(validated.reason);
+    const model = new NotebookDocumentModel(content, this.snapshot.title);
+    let position: number | undefined;
+    model.state.doc.descendants((node, index) => {
+      if (node.type.name === 'embed' && node.attrs.type === 'table' && node.attrs.refId === blockId)
+        position = index;
+    });
+    if (position === undefined)
+      throw new Error('This notebook has no unique table with that identity.');
+    const node = model.state.doc.nodeAt(position)!;
+    const transaction = closeHistory(model.state.tr).setNodeMarkup(position, undefined, {
+      ...node.attrs,
+      data,
+    });
+    if (canonicalNotebookJson(content) === canonicalNotebookJson(transaction.doc.toJSON())) return;
+    this.capture(transaction, transaction.doc.toJSON());
+    this.projectEditors(this.content!);
   }
   async flush(purpose: FileDocumentFlushPurpose = 'synchronize'): Promise<void> {
     if (purpose === 'discard') {
@@ -283,7 +379,10 @@ export class NativeNotebookDocumentClient {
     await this.tail;
     if (this.error) throw new Error(this.error);
   }
-  async command(operation: NativeNotebookRequest['operation']): Promise<NotebookDocumentSnapshot> {
+  async command(
+    operation: NativeNotebookRequest['operation'],
+    intent?: { requestId: string; expectedRevision: string }
+  ): Promise<NotebookDocumentSnapshot> {
     if (
       !['inspect', 'inspect-copy', 'schema', 'capture-save', 'await-save', 'keep-local'].includes(
         operation.kind
@@ -302,8 +401,8 @@ export class NativeNotebookDocumentClient {
         acknowledgement = this.acknowledgedCapture;
       const snapshot = await platform().notebook.execute({
         documentId: this.nativeDocumentId,
-        expectedRevision: current.revision,
-        requestId: crypto.randomUUID(),
+        expectedRevision: intent?.expectedRevision ?? current.revision,
+        requestId: intent?.requestId ?? crypto.randomUUID(),
         operation,
       });
       if (
@@ -355,6 +454,7 @@ export class NativeNotebookDocumentClient {
     this.saves++;
     this.notify();
     this.lastCommandError = null;
+    this.lastSaveSuperseded = false;
     const run = this.command({ kind: 'capture-save' })
       .then(async (capture) => {
         if (!capture.saveCaptureId)
@@ -366,13 +466,16 @@ export class NativeNotebookDocumentClient {
         await confirmNativeTableNotebookSave(tableSave, capture, committed);
         confirmNativeNotebookSave(notebookSave, capture, committed, persistedFingerprint);
         const snapshot = await this.command({ kind: 'inspect-copy' });
-        return (
+        const superseded = version !== this.inputVersion || this.pending > 0;
+        const settled =
           !snapshot.dirty &&
           !snapshot.saving &&
-          (!snapshot.publication || snapshot.publication.status === 'settled') &&
-          version === this.inputVersion &&
-          !this.pending
-        );
+          (!snapshot.publication || snapshot.publication.status === 'settled');
+        if (superseded) {
+          this.lastSaveSuperseded = true;
+          return false;
+        }
+        return settled;
       })
       .catch((error) => {
         observeNotebookSaveFailure(notebookSave, error);
@@ -389,6 +492,7 @@ export class NativeNotebookDocumentClient {
   }
   async discard(): Promise<void> {
     await this.tail.catch(() => {});
+    this.tail = Promise.resolve();
     const current = await platform().notebook.execute({
       documentId: this.nativeDocumentId,
       operation: { kind: 'inspect-copy' },
@@ -400,6 +504,9 @@ export class NativeNotebookDocumentClient {
       operation: { kind: 'discard' },
     });
     this.error = null;
+    this.lastCommandError = null;
+    this.lastSaveSuperseded = false;
+    this.acknowledgedCapture = null;
     this.observe(snapshot);
   }
   history(direction: 'undo' | 'redo'): boolean {
@@ -408,18 +515,17 @@ export class NativeNotebookDocumentClient {
     void this.command({ kind: direction }).catch(() => {});
     return true;
   }
-  private project(): void {
+  private projectEditors(content: JSONContent): void {
     const snapshot = this.snapshot;
     if (!snapshot) return;
     this.applying = true;
     try {
       for (const editor of this.editors) {
         if (editor.isDestroyed) continue;
-        const changed =
-          canonicalNotebookJson(editor.getJSON()) !== canonicalNotebookJson(snapshot.copy.content);
+        const changed = canonicalNotebookJson(editor.getJSON()) !== canonicalNotebookJson(content);
         if (changed) {
           const selection = editor.state.selection;
-          editor.commands.setContent(snapshot.copy.content, { emitUpdate: false });
+          editor.commands.setContent(content, { emitUpdate: false });
           const size = editor.state.doc.content.size;
           editor.commands.setTextSelection({
             from: Math.min(selection.from, size),
@@ -428,10 +534,15 @@ export class NativeNotebookDocumentClient {
         }
         editor.setEditable(!snapshot.readOnly && !snapshot.recovery && !this.error, false);
       }
-      projectNotebookDocumentSnapshot(snapshot);
     } finally {
       this.applying = false;
     }
+  }
+  private project(): void {
+    const snapshot = this.snapshot;
+    if (!snapshot) return;
+    this.projectEditors(snapshot.copy.content);
+    projectNotebookDocumentSnapshot(snapshot);
   }
   private offerRecovery(): void {
     const recovery = this.snapshot?.recovery;

@@ -50,7 +50,7 @@ vi.mock('@waypoint/api-client', () => ({
   cancelJobComputeProviderIdCancelPost: api.cancel,
 }));
 
-vi.mock('./sidecar-client', () => ({ configureSidecarApiClient: vi.fn(async () => undefined) }));
+vi.mock('./sidecar-client', () => ({ resolveSidecarApiClient: vi.fn(async () => ({ options: (options: RequestInit = {}) => options })) }));
 
 const platformBridge = vi.hoisted(() => ({
   listProviders: vi.fn(async () => [
@@ -180,7 +180,7 @@ import {
   computeSubmitTool,
   computeValidateTool,
 } from './compute';
-import { assertToolOperationResult } from '../../agent-bridge/public/tool-result';
+import { assertToolOperationResult } from '../../agent-bridge/tool-result';
 import { assertMcpOutput } from '../../../test-utils/mcp-output-test-helper';
 
 type Exec<T> = (args: T, ctx: Record<string, unknown>) => Promise<unknown>;

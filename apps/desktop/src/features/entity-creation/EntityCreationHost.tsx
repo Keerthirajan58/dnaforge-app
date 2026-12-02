@@ -1,3 +1,5 @@
+import { emitDesktopEvent } from '../../shared/desktop-event-bus';
+import { schemaEntityTypeLabel } from '@waypoint/scientific-artifacts/shared/entity-types';
 import {
   usePresentationOverlay,
   PresentationScopeContext,
@@ -9,15 +11,15 @@ import { Button, UI_CARD_CLASS } from '../../components/ui';
 import { useEffect, useMemo, useState } from 'react';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useToastStore } from '../../stores/toast-store';
-import { findContainingPathBoundary } from '../../shared/path-boundary';
-import type { LimsSchemaDefinitionView } from '../../shared/lims';
-import { StrainCreationForm } from '../lims/public/components/StrainCreationForm';
-import { getLimsSchemas } from '../lims/public/operations';
+import { findContainingPathBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
+import type { LimsSchemaDefinitionView } from '@waypoint/scientific-artifacts/shared/lims';
+import { StrainCreationForm } from '../lims/components/StrainCreationForm';
+import { getLimsSchemas } from '../lims/operations';
 import {
   recordEntityArtifact,
   EntityArtifactCreationProjectionError,
-} from '../lims/public/record-entity-artifact';
-import type { RecordEntityArtifactInput } from '../lims/public/record-entity-artifact';
+} from '../lims/record-entity-artifact';
+import type { RecordEntityArtifactInput } from '../lims/record-entity-artifact';
 import { useEntityCreationStore } from './entity-creation-store';
 import {
   SchemaEntityCreationForm,
@@ -143,14 +145,10 @@ export function EntityCreationHost({ onOpenRegistryEntity }: EntityCreationHostP
         definition: 'entity-creation-host-created-example',
       }
     );
-    window.dispatchEvent(
-      new CustomEvent('waypoint:workspace-files-changed', {
-        detail: {
+    emitDesktopEvent("waypoint:workspace-files-changed", {
           workspaceRoot: input.workspaceRoot,
           revealPath: saved.artifactPath,
-        },
-      })
-    );
+        });
     onOpenRegistryEntity?.(saved.artifact.id, saved.artifact.name);
   };
 
@@ -158,7 +156,7 @@ export function EntityCreationHost({ onOpenRegistryEntity }: EntityCreationHostP
     request.entityType === 'strains'
       ? 'Create strain'
       : selectedSchema
-        ? `Create ${selectedSchema.displayName}`
+        ? `Create ${schemaEntityTypeLabel(selectedSchema)}`
         : 'Create Registry entity';
 
   return (
@@ -258,10 +256,10 @@ export function EntityCreationHost({ onOpenRegistryEntity }: EntityCreationHostP
                     type="button"
                     data-testid={`schema-entity-type-${schema.entityKind}`}
                     onClick={() => setSelectedSchemaId(schema.schemaId)}
-                    className={`${UI_CARD_CLASS} text-left hover:bg-bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
+                    className={`${UI_CARD_CLASS} text-left wp-interactive `}
                   >
                     <span className="flex items-center gap-2 text-sm font-medium text-fg">
-                      <span>{schema.displayName}</span>
+                      <span>{schemaEntityTypeLabel(schema)}</span>
                       <SchemaOriginBadge builtin={schema.builtin} />
                     </span>
                     <span className="mt-1 block text-xs leading-snug text-fg-muted">

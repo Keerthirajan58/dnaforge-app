@@ -5,8 +5,8 @@ import { WorkspaceCommandProvider as CommandScopeProvider } from '../../../test/
 import {
   useDocumentLifecycle,
   useDocumentSaveCommand,
-} from '../../../shared/use-document-lifecycle';
-import { useCanvasStore } from '../../canvas/public/store';
+} from '../../../hooks/use-document-lifecycle';
+import { useCanvasStore } from '../../canvas/store';
 import { useSequencePersistence } from './useSequencePersistence';
 import type { SequenceDocumentSaveCompletion } from '../complete-sequence-document-save';
 import { useSequenceStore } from '../store';
@@ -292,6 +292,7 @@ describe('useSequencePersistence.save ', () => {
         target: { kind: 'sequence-document', documentId: PATH },
         tabId: 'first-sequence-tab',
         isDirty: () => useSequenceStore.getState().isDirty(PATH),
+        readRevision: () => useSequenceStore.getState().getVersion(PATH),
         save: () => persistence.save(),
         discard: () => useSequenceStore.getState().discardEdits(PATH),
       });
@@ -309,6 +310,7 @@ describe('useSequencePersistence.save ', () => {
         target: { kind: 'sequence-document', documentId: otherId },
         tabId: 'other-sequence-tab',
         isDirty: () => useSequenceStore.getState().isDirty(otherId),
+        readRevision: () => useSequenceStore.getState().getVersion(otherId),
         save: () => persistence.save(),
         discard: () => useSequenceStore.getState().discardEdits(otherId),
       });

@@ -1,3 +1,4 @@
+import type { AnnotationDataAppearanceV1 } from '@waypoint/genome-renderer/pure';
 import { isAnnotationColorRoleKeyV1 } from '@waypoint/genome-renderer/pure';
 import {
   COMPILED_BROAD_SURFACE_ADMISSION_PROVENANCE_V1,
@@ -71,6 +72,7 @@ export interface AssemblyCompiledBroadRasterLoaderTargetV1 {
   readonly genomeLengthBp: number;
   readonly placementFingerprint: string;
   readonly sceneRequest: AssemblyAnnotationSceneReadRequest;
+  readonly appearance?: AnnotationDataAppearanceV1;
   readonly artifact: AssemblyAnnotationSceneArtifactContract;
   readonly expectedAssetGeneration?: AssemblyReferenceAssetGenerationV1 | null;
   readonly policy: AssemblyAnnotationRuntimePolicy;
@@ -282,6 +284,11 @@ export interface AssemblyCompiledBroadRasterReadinessReceiptV1 {
 }
 
 interface AssemblyCompiledBroadRasterLoaderDependenciesV1 {
+  readonly prepareAppearance?: (
+    request: import('../../../shared/indexed-genome').AssemblyAnnotationAppearancePrepareRequestV1
+  ) => Promise<
+    import('../../../shared/indexed-genome').AssemblyAnnotationAppearancePrepareResultV1
+  >;
   readonly readManifest: (
     request: AssemblyCompiledBroadRasterManifestRequestV1
   ) => Promise<AssemblyCompiledBroadRasterManifestResultV1 | null>;
@@ -399,7 +406,9 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
   #readiness: AssemblyCompiledBroadRasterReadinessV1 = 'idle';
   #policyControlsReadiness: AssemblyCompiledBroadRasterPolicyControlsReadinessV1 = 'idle';
   #rendererRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  #rendererRetryAttempt = 0;
   #demandRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  #demandRetryAttempt = 0;
   #repairRetryTimer: ReturnType<typeof setTimeout> | null = null;
   #repairReprobeMode: 'cells' | 'catalog' | null = null;
   #repairRetryBackoffExponent = 0;
@@ -466,6 +475,14 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     target: AssemblyCompiledBroadRasterLoaderTargetV1,
     forceManifestReprobe = false
   ): Promise<void> {
+    await this.#reconcileInternal(target, forceManifestReprobe, false);
+  }
+
+  async #reconcileInternal(
+    target: AssemblyCompiledBroadRasterLoaderTargetV1,
+    forceManifestReprobe: boolean,
+    fromRendererRetry: boolean
+  ): Promise<void> {
     if (this.#disposed) return;
     const nextTarget = freezeTarget(target);
     this.#recordCompiledBroadTargetIdentityChange(this.#target, nextTarget);
@@ -477,11 +494,12 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
       forceManifestReprobe
     );
     if (reusableRenderer) {
+      this.#rendererRetryAttempt = 0;
       await this.#reconcileSameRasterTarget(nextTarget, reusableRenderer);
       return;
     }
 
-    this.#resetCompiledBroadReconcileState();
+    this.#resetCompiledBroadReconcileState(!fromRendererRetry);
     const generation = ++this.#generation;
     this.#target = nextTarget;
     if (
@@ -493,6 +511,7 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
         generation
       )
     ) {
+      this.#rendererRetryAttempt = 0;
       return;
     }
     await this.#admitFreshCompiledBroadManifest(target, nextTarget, generation);
@@ -589,13 +608,13 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     await this.refreshDemand(false);
   }
 
-  #resetCompiledBroadReconcileState(): void {
+  #resetCompiledBroadReconcileState(resetRendererRetryBackoff = true): void {
     this.#dropPendingAdmissionBatch('target-reconciled');
     this.#cameraDemandDirty = false;
     this.#postPresentWorkScheduled = false;
     this.#resetIdleWarmPlan();
-    this.#clearRendererRetry();
-    this.#clearDemandRetry();
+    this.#clearRendererRetry(resetRendererRetryBackoff);
+    this.#clearDemandRetry(true);
     this.#clearRepairRetry(true);
     this.#abortManifestPublication();
   }
@@ -666,6 +685,7 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     const request: AssemblyCompiledBroadRasterManifestRequestV1 = {
       contract: ASSEMBLY_COMPILED_BROAD_RASTER_WIRE_V1,
       scene: target.sceneRequest,
+      ...(target.appearance ? { appearance: target.appearance } : {}),
     };
     const presentationLifecycle = this.#rendererPresentationLifecycle();
     const renderer = presentationLifecycle?.renderer ?? null;
@@ -676,6 +696,7 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
       this.#scheduleRendererRetry(generation, target.identityKey);
       return;
     }
+    this.#rendererRetryAttempt = 0;
     if (
       !this.#armRendererRequirement(renderer, {
         identityKey: `scene:${target.sceneRequest.assemblyId}`,
@@ -688,6 +709,24 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     const publicationController = target.expectedAssetGeneration ? new AbortController() : null;
     if (publicationController) this.#manifestPublicationController = publicationController;
     try {
+      if (target.appearance) {
+        const prepared = await this.#dependencies.prepareAppearance?.({
+          ...request,
+          appearance: target.appearance,
+        });
+        if (this.#isStale(generation, target.identityKey)) {
+          this.#stale('appearance');
+          return;
+        }
+        if (
+          prepared?.status !== 'ready' ||
+          prepared.appearanceFingerprint !== target.appearance.fingerprint
+        ) {
+          throw new Error(
+            `Annotation data colors are unavailable: ${prepared?.status === 'unavailable' ? prepared.reason : 'preparation-unavailable'}`
+          );
+        }
+      }
       let publicationAttempt = 0;
       const readManifest =
         async (): Promise<AssemblyCompiledBroadRasterManifestResultV1 | null> => {
@@ -822,24 +861,33 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     }
     this.#cameraNotificationCount += 1;
     if (this.#postPresentWorkScheduled) this.#coalescedCameraNotificationCount += 1;
-    this.#clearDemandRetry();
+    this.#clearDemandRetry(true);
     this.#demandEpoch += 1;
     this.#cameraDemandDirty = true;
     this.#schedulePostPresentWork();
   }
 
-  async refreshDemand(_cameraChanged = false): Promise<void> {
+  async refreshDemand(cameraChanged = false): Promise<void> {
+    await this.#refreshDemandInternal(cameraChanged, false);
+  }
+
+  async #refreshDemandInternal(_cameraChanged: boolean, fromDemandRetry: boolean): Promise<void> {
     if (this.#disposed) return;
-    this.#clearDemandRetry();
+    this.#clearDemandRetry(!fromDemandRetry);
     this.#demandEpoch += 1;
     this.#pumpAgain = true;
     if (!this.#pumpPromise) {
       this.#pumpPromise = this.#drainDemand().finally(() => {
         this.#pumpPromise = null;
         if (this.#pumpAgain && !this.#disposed) {
-          void this.refreshDemand(false);
-        } else if (this.#idleWarmPending && !this.#disposed) {
-          this.#schedulePostPresentWork();
+          void this.#refreshDemandInternal(false, fromDemandRetry);
+        } else {
+          if (this.#demandRetryTimer === null) {
+            this.#demandRetryAttempt = 0;
+          }
+          if (this.#idleWarmPending && !this.#disposed) {
+            this.#schedulePostPresentWork();
+          }
         }
       });
     }
@@ -962,8 +1010,8 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     this.#generation += 1;
     this.#demandEpoch += 1;
     this.#resetIdleWarmPlan();
-    this.#clearRendererRetry();
-    this.#clearDemandRetry();
+    this.#clearRendererRetry(true);
+    this.#clearDemandRetry(true);
     this.#clearRepairRetry(true);
     this.#abortManifestPublication();
     this.#target = null;
@@ -981,8 +1029,8 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     this.#generation += 1;
     this.#demandEpoch += 1;
     this.#resetIdleWarmPlan();
-    this.#clearRendererRetry();
-    this.#clearDemandRetry();
+    this.#clearRendererRetry(true);
+    this.#clearDemandRetry(true);
     this.#clearRepairRetry(true);
     this.#abortManifestPublication();
     this.#pumpAgain = false;
@@ -2092,6 +2140,7 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
     const request: AssemblyCompiledBroadRasterManifestRequestV1 = {
       contract: ASSEMBLY_COMPILED_BROAD_RASTER_WIRE_V1,
       scene: ready.target.sceneRequest,
+      ...(ready.target.appearance ? { appearance: ready.target.appearance } : {}),
     };
     let wireResult: AssemblyCompiledBroadRasterManifestResultV1 | null;
     try {
@@ -2274,20 +2323,28 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
 
   #scheduleDemandRetry(): void {
     if (this.#demandRetryTimer !== null || this.#disposed) return;
+    if (this.#demandRetryAttempt >= 12) return;
+    const delayMs = Math.min(1_000, 16 * 2 ** this.#demandRetryAttempt);
+    this.#demandRetryAttempt += 1;
     this.#demandRetryTimer = setTimeout(() => {
       this.#demandRetryTimer = null;
-      void this.refreshDemand(false);
-    }, 16);
+      void this.#refreshDemandInternal(false, true);
+    }, delayMs);
   }
 
-  #clearDemandRetry(): void {
-    if (this.#demandRetryTimer === null) return;
-    clearTimeout(this.#demandRetryTimer);
-    this.#demandRetryTimer = null;
+  #clearDemandRetry(resetBackoff = false): void {
+    if (this.#demandRetryTimer !== null) {
+      clearTimeout(this.#demandRetryTimer);
+      this.#demandRetryTimer = null;
+    }
+    if (resetBackoff) this.#demandRetryAttempt = 0;
   }
 
   #scheduleRendererRetry(generation: number, identityKey: string): void {
     if (this.#rendererRetryTimer !== null || this.#disposed) return;
+    if (this.#rendererRetryAttempt >= 12) return;
+    const delayMs = Math.min(1_000, 16 * 2 ** this.#rendererRetryAttempt);
+    this.#rendererRetryAttempt += 1;
     const schedule = this.#dependencies.scheduleDelayedWork ?? setTimeout;
     this.#rendererRetryTimer = schedule(() => {
       this.#rendererRetryTimer = null;
@@ -2299,14 +2356,16 @@ export class AssemblyCompiledBroadRasterLoaderV1 {
       ) {
         return;
       }
-      void this.reconcile(target, true);
-    }, 16);
+      void this.#reconcileInternal(target, true, true);
+    }, delayMs);
   }
 
-  #clearRendererRetry(): void {
-    if (this.#rendererRetryTimer === null) return;
-    (this.#dependencies.cancelDelayedWork ?? clearTimeout)(this.#rendererRetryTimer);
-    this.#rendererRetryTimer = null;
+  #clearRendererRetry(resetBackoff = false): void {
+    if (this.#rendererRetryTimer !== null) {
+      (this.#dependencies.cancelDelayedWork ?? clearTimeout)(this.#rendererRetryTimer);
+      this.#rendererRetryTimer = null;
+    }
+    if (resetBackoff) this.#rendererRetryAttempt = 0;
   }
 
   #clearRepairRetry(resetBackoff: boolean): void {

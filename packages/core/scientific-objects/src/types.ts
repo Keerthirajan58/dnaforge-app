@@ -1,3 +1,4 @@
+import type { WorkTaskDocument } from './work-task-types';
 import type {
   BlobHash,
   CanonicalMap,
@@ -121,7 +122,8 @@ export type ScientificDocument =
   | BindingEvidenceDocument
   | StrainSequenceDocument
   | StrainDescentDocument
-  | AcceptedAssemblyDocument;
+  | AcceptedAssemblyDocument
+  | WorkTaskDocument;
 
 export interface ScientificSnapshot extends RevisionPin {
   readonly document: ScientificDocument;
@@ -155,3 +157,12 @@ export interface ScientificIssue {
 }
 
 export type BindingEvidenceFreshness = 'current' | 'stale' | 'unavailable';
+
+export interface ScientificAcceptedDocumentRevision {
+  readonly kind: 'accepted-object';
+  readonly contentSha256: string;
+  readonly resourceId: string;
+  readonly resourceRevisionId: string;
+  readonly workspaceVersionId: string;
+  readonly sequenceEditParentEventId: string | null;
+}

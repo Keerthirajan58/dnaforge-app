@@ -1,4 +1,10 @@
+import type {
+  ComparisonProjection,
+  ComparisonCamera,
+  ComparisonHit,
+} from '../comparison-projection';
 import type { CanvasFrustration } from './canvas-frustration';
+import type { ContactCamera, ContactHit, ContactProjection } from '../contact-projection';
 import type { AnnotationRolePaletteOverridesV1 } from '../annotation-role-palette';
 import type {
   Primer,
@@ -21,6 +27,7 @@ import type {
   ReadHitPayload,
   RenderState,
   FeatureHitPayload,
+  WebGLFatalFrameCircuitSnapshot,
   WebGLHitTarget,
   WebGLThemeMode,
 } from '@waypoint/genome-renderer';
@@ -91,6 +98,14 @@ export interface SelectedCodonInfo {
 export type HiddenMapIdlePolicy = 'short-timeout' | 'bounded-lru' | 'host-retained';
 
 export interface UsePixiMapOptions {
+  comparisonProjection?: ComparisonProjection | null;
+  onComparisonHover?: (hit: ComparisonHit | null) => void;
+  onComparisonClick?: (hit: ComparisonHit | null) => void;
+  onComparisonCameraChange?: (camera: ComparisonCamera, reason: 'scroll' | 'zoom') => void;
+  contactProjection?: ContactProjection | null;
+  onContactHover?: (hit: ContactHit | null) => void;
+  onContactClick?: (hit: ContactHit | null) => void;
+  onContactCameraChange?: (camera: ContactCamera, reason: 'scroll' | 'zoom') => void;
   onUiFrustration?: (event: CanvasFrustration) => void;
   genome: Genome | null;
 
@@ -228,6 +243,12 @@ export interface UsePixiMapOptions {
 
   onRendererGenomeCommit?: (epoch: number) => void;
 
+  onFatalFrameError?: (failure: WebGLFatalFrameCircuitSnapshot) => void;
+
+  onWebGLContextLost?: () => void;
+
+  onWebGLContextRestored?: () => void;
+
   syncViewportRangeOnCameraScroll?: boolean;
   onContextMenu?: (
     event: MouseEvent,
@@ -248,6 +269,10 @@ export interface PixiPresentedFrame {
 }
 
 export interface PixiMapHandle {
+  getComparisonCamera: () => ComparisonCamera | null;
+  setComparisonCamera: (camera: ComparisonCamera) => ComparisonCamera | null;
+  getContactCamera: () => ContactCamera | null;
+  setContactCamera: (camera: ContactCamera) => ContactCamera | null;
   getState: () => RenderState | null;
 
   requestRender: () => void;
@@ -281,4 +306,6 @@ export interface PixiMapHandle {
   setSelectedCodons: (codons: ReadonlyArray<SelectedCodonInfo>) => void;
 
   getLinearRenderer: () => PixiLinearRenderer | null;
+
+  recoverRenderer?: () => void;
 }

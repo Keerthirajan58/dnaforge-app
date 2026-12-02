@@ -1,4 +1,8 @@
 import {
+  entityKindPluralLabel,
+  schemaEntityTypeLabel,
+} from '@waypoint/scientific-artifacts/shared/entity-types';
+import {
   usePresentationOverlay,
   PresentationScopeContext,
 } from '../../../presentation/PresentationSurface';
@@ -29,7 +33,8 @@ import {
   type LimsImportColumnMappingOverride,
   type LimsImportPlan,
   type LimsSchemaDefinitionView,
-} from '../../../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
+import { registryImportKindNoun } from '../../../shared/registry-artifacts/open-sequence-kind';
 import { isRegisterableOpenSequenceKind } from '../register-open-sequence';
 import type { WorkbookSheetPreview } from '../ingress';
 import { XIcon, CheckIcon } from '../../../components/icons/glyphs';
@@ -49,22 +54,13 @@ export type ImportDoorKind = LimsEntityKind;
 
 const SEQUENCE_DOOR_KINDS: ReadonlySet<string> = new Set(['plasmid', 'chromosome', 'genome']);
 
-const FRIENDLY_PLURAL: Partial<Record<string, string>> = {
-  oligo: 'DNA oligos',
-  rna_oligo: 'RNA oligos',
-  strain: 'strains',
-  protein: 'proteins',
-  sequence: 'sequences',
-};
-
-const PRIMARY_TILES: { kind: ImportDoorKind; label: string; sub: string; testid?: string }[] = [
-  { kind: 'oligo', label: 'DNA oligos', sub: 'DNA oligos from a spreadsheet' },
-  { kind: 'rna_oligo', label: 'RNA oligos', sub: 'RNA oligos from a spreadsheet' },
-  { kind: 'strain', label: 'Strains', sub: 'strains from a spreadsheet' },
+const PRIMARY_TILES: { kind: ImportDoorKind; sub: string; testid?: string }[] = [
+  { kind: 'oligo', sub: 'DNA oligos from a spreadsheet' },
+  { kind: 'rna_oligo', sub: 'RNA oligos from a spreadsheet' },
+  { kind: 'strain', sub: 'strains from a spreadsheet' },
 
   {
     kind: 'sequence',
-    label: 'Sequences',
     sub: 'DNA sequence files',
     testid: 'lims-import-type-sequences',
   },
@@ -86,10 +82,9 @@ function kindNoun(
   schemas: LimsSchemaDefinitionView[],
   plural: boolean
 ): string {
-  const p =
-    FRIENDLY_PLURAL[kind] ??
-    `${(schemas.find((s) => s.entityKind === kind)?.displayName ?? kind).toLowerCase()}s`;
-  return plural ? p : p.replace(/s$/, '');
+  const custom = schemas.find((schema) => schema.entityKind === kind && !schema.builtin);
+  if (custom) return plural ? `${custom.displayName} records` : custom.displayName;
+  return registryImportKindNoun(kind, plural);
 }
 
 export type WizardStep = 'type' | 'file' | 'destination' | 'review';
@@ -307,7 +302,7 @@ export function LimsImportWizard({
               data-testid="lims-import-cancel"
               aria-label="Close"
               onClick={onCancel}
-              className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded text-fg-muted hover:bg-bg-muted hover:text-fg"
+              className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded text-fg-muted wp-interactive "
             >
               <XIcon />
             </button>
@@ -338,6 +333,7 @@ export function LimsImportWizard({
                   (job ? (
                     <SheetPickerPane
                       job={job}
+                      noun={kindNoun(job.kind, schemas, true)}
                       onSelectTab={onSelectTab}
                       onToggleTabSelected={onToggleTabSelected}
                     />
@@ -597,7 +593,7 @@ function DataTabButton({
       className={`flex-shrink-0 rounded-t-md border px-4 py-1.5 text-sm font-medium ${
         active
           ? '-mb-px border-border border-b-bg bg-bg text-fg'
-          : 'border-transparent bg-bg-muted/40 text-fg-muted hover:bg-bg-muted/70 hover:text-fg'
+          : 'border-transparent bg-bg-muted/40 text-fg-muted wp-interactive '
       }`}
     >
       {children}
@@ -699,7 +695,7 @@ function StepRail({
             disabled={!row.enabled}
             onClick={() => onGoto(row.step)}
             className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-              isActive ? 'bg-bg font-medium text-fg shadow-sm' : 'text-fg-muted hover:bg-bg/60'
+              isActive ? 'bg-bg font-medium text-fg shadow-sm' : 'text-fg-muted wp-interactive'
             }`}
           >
             <span
@@ -770,7 +766,9 @@ function TypeStep({
             onClick={() => onChoose(tile.kind)}
             className={tileClass(tile.kind)}
           >
-            <span className="text-xs font-semibold text-fg">{tile.label}</span>
+            <span className="text-xs font-semibold text-fg">
+              {entityKindPluralLabel(tile.kind)}
+            </span>
             <span className="text-[11px] leading-snug text-fg-muted">{tile.sub}</span>
           </button>
         ))}
@@ -800,7 +798,7 @@ function TypeStep({
                       : 'border-transparent text-fg hover:border-accent/40'
                   }`}
                 >
-                  {schema.displayName}
+                  {schemaEntityTypeLabel(schema)}
                 </button>
               ))}
             </div>
@@ -843,7 +841,7 @@ function SheetTabStrip({
             className={`flex max-w-[220px] flex-shrink-0 items-center gap-2 rounded-t-md border px-3 py-1.5 text-xs ${
               isActive
                 ? '-mb-px border-border border-b-bg bg-bg font-semibold text-fg'
-                : 'border-transparent bg-bg-muted/40 text-fg-muted hover:bg-bg-muted/70 hover:text-fg'
+                : 'border-transparent bg-bg-muted/40 text-fg-muted wp-interactive '
             } ${tab.selected ? '' : 'opacity-70'}`}
           >
             <input
@@ -880,10 +878,12 @@ function SheetTabStrip({
 
 function SheetPickerPane({
   job,
+  noun,
   onSelectTab,
   onToggleTabSelected,
 }: {
   job: WorkbookReviewView;
+  noun: string;
   onSelectTab?(sheetName: string): void;
   onToggleTabSelected?(sheetName: string): void;
 }) {
@@ -897,7 +897,7 @@ function SheetPickerPane({
       />
       <div className="border-b border-border px-4 py-2 text-xs text-fg-muted">
         Check the sheets to import — all import as{' '}
-        <span className="font-medium text-fg">{kindNounFromView(job)}</span>.
+        <span className="font-medium text-fg">{noun}</span>.
       </div>
       {activeTab?.planError ? (
         <div className="flex flex-1 items-center justify-center px-6 text-center text-sm text-error">
@@ -912,10 +912,6 @@ function SheetPickerPane({
       )}
     </div>
   );
-}
-
-function kindNounFromView(job: WorkbookReviewView): string {
-  return FRIENDLY_PLURAL[job.kind] ?? `${job.kind}s`;
 }
 
 function ReviewPane({

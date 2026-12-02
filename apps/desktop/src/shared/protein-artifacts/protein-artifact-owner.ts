@@ -1,8 +1,8 @@
 import { withUserMessage } from '@waypoint/user-messages';
 import type { ArtifactRegistryOperations } from '../artifact-operation-ports';
 import type { createEntityArtifactOwner } from '../registry-artifacts/entity-artifact-owner';
-import { isSafeWorkspaceRelativePath, pathRelativeToBoundary } from '../path-boundary';
-import type { LimsEntity, LimsFieldDefinition } from '../lims';
+import { isSafeWorkspaceRelativePath, pathRelativeToBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
+import type { LimsEntity, LimsFieldDefinition } from '@waypoint/scientific-artifacts/shared/lims';
 import {
   buildInlineProteinSequenceRef,
   normalizeProteinSequence,
@@ -10,13 +10,17 @@ import {
 } from '../registry-artifacts/protein-sequence-value';
 import { EntityArtifactCreationProjectionError } from '../registry-artifacts/entity-artifact-owner';
 
-import { ENTITY_ARTIFACT_SUFFIX, sanitizeEntityArtifactStem } from '../entity-artifact';
+import {
+  ENTITY_ARTIFACT_SUFFIX,
+  sanitizeEntityArtifactStem,
+  serializeEntityArtifact,
+} from '@waypoint/scientific-artifacts/shared/entity-artifact';
 import type {
   EntityArtifactRelationshipV1,
   EntityArtifactSourceV1,
   EntityArtifact,
-} from '../entity-artifact';
-import { sha256Hex } from '../primer-artifacts/primer-artifact';
+} from '@waypoint/scientific-artifacts/shared/entity-artifact';
+import { sha256Hex } from '@waypoint/scientific-artifacts/shared/primers/primer-artifact';
 export class ProteinProjectionError extends Error {
   readonly code = 'PROTEIN_REGISTRY_RECONCILIATION_REQUIRED';
 
@@ -67,7 +71,14 @@ export interface ProteinArtifactPathValidation {
   error?: string;
 }
 
+export interface PublishedProteinDraft {
+  id: string;
+  relativePath: string;
+  contentHash: string;
+}
+
 export interface RecordedProteinArtifact {
+  contentHash: string;
   artifactPath: string;
   artifactAbsolutePath: string;
   artifact: EntityArtifact;
@@ -207,6 +218,7 @@ export function createProteinArtifactOwner(dependencies: createProteinArtifactOw
     }
     return {
       artifactPath: recorded.relativePath,
+      contentHash: await sha256Hex(serializeEntityArtifact(recorded.artifact)),
       artifactAbsolutePath: recorded.artifactPath,
       artifact: recorded.artifact,
       limsEntity,

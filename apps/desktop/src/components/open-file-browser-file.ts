@@ -1,12 +1,13 @@
 import { toUserMessage } from '@waypoint/user-messages';
 import type { DocumentPackageKind } from '../shared/document-package';
 import type { TabType } from '../features/canvas/types';
-import { useCanvasStore } from '../features/canvas/public/store';
-import type { ManagedSequenceDocumentRef } from '../shared/managed-sequence-document';
+import { useCanvasStore } from '../features/canvas/store';
+import type { ManagedSequenceDocumentRef } from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 import { resolveSequencePackageProductPath } from '../features/sequence/sequence-package-product';
 import { scientificPackageMetaPath } from '../shared/scientific-package';
 import { useToastStore } from '../stores/toast-store';
 import { getTabTypeForFile } from '../utils/fileTypes';
+import { tablePackagePaths } from '../shared/table-package';
 
 export async function openFileBrowserFile(
   entry: {
@@ -47,9 +48,11 @@ export async function openFileBrowserFile(
     const path =
       entry.packageKind === 'sequence'
         ? await resolveSequencePackageProductPath(entry.path)
-        : entry.packageKind === 'protocol' || entry.packageKind === 'protocol-run'
-          ? scientificPackageMetaPath(entry.path, entry.packageKind)
-          : entry.path;
+        : entry.packageKind === 'table'
+          ? tablePackagePaths(entry.path).headPath
+          : entry.packageKind === 'protocol' || entry.packageKind === 'protocol-run'
+            ? scientificPackageMetaPath(entry.path, entry.packageKind)
+            : entry.path;
     present(path, getTabTypeForFile(path));
   } catch (error) {
     useToastStore.getState().addToast(toUserMessage(error, 'operation.failed'), {

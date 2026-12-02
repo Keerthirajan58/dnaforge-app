@@ -1,3 +1,4 @@
+import type { WorkspaceSyncSelectionUpdate } from '../shared/workspace-sync-selection';
 import type {
   AppendProjectMemoryEventInput,
   ProjectMemorySnapshot,
@@ -166,18 +167,6 @@ import type {
   AgentAttachmentReadRequest,
   AgentAttachmentReadResult,
 } from '../shared/agent-attachments';
-import type {
-  FileActivationDelivery,
-  FileAssociationDefaultRequestResult,
-  FileAssociationHandlerStatus,
-  MaterializeQuickLookPackageRequest,
-  PrepareQuickLookPackageRequest,
-  PromoteQuickLookPackageRequest,
-  PromoteQuickLookPackageResult,
-  QuickLookPackageReceipt,
-} from '../shared/file-association-ipc';
-import type { FileAssociationFamilyId } from '../shared/file-associations';
-
 import type { AdmittedTextFileReadRequest } from '../shared/admitted-file-read';
 import type { UpdateInstallResult, UpdateSimulationArguments } from '../shared/update-ipc';
 import type { PrepackedAnnotationSceneLoadInput } from '@waypoint/genome-renderer';
@@ -268,6 +257,7 @@ import type {
   CreateEmptyWorkspaceResult,
   ImportContentRequest,
   ImportFileRequest,
+  ImportFileAsWorkspaceRequest,
   ImportFileResult,
   ImportManagedWorkspaceRequest,
   ImportManagedWorkspaceResult,
@@ -448,7 +438,7 @@ import type {
 import type {
   ExternalProviderSourceRequest,
   ExternalProviderSourceResult,
-} from '../shared/benchling-migration-raw-source';
+} from '@waypoint/scientific-artifacts/shared/benchling-migration-raw-source';
 import type {
   MigrationRenderValidationRequest,
   MigrationRenderValidationResponse,
@@ -508,7 +498,7 @@ import type {
   LimsEntityHistoryEntry,
   LimsAuditRow,
   LimsSchemaRow,
-} from '../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 import type {
   AgentAuthEnvelopeShape,
   AgentAuthOptionsShape,
@@ -548,7 +538,16 @@ export type * from '../shared/agent-runtime-ipc';
 export type * from '../shared/agent-capability-controls';
 
 export interface PlatformBridge {
+  entityDiscovery: import('../shared/ipc/contract').ClientOf<
+    typeof import('../shared/ipc/entity-discovery.contract').entityDiscoveryContract
+  >;
+  entityReconcile?: import('../shared/ipc/contract').ClientOf<
+    typeof import('../shared/ipc/entity-reconcile.contract').entityReconcileContract
+  >;
   notebook: {
+    migrateLegacyProjectFiles(request: {
+      workspaceRoot: string;
+    }): Promise<import('../shared/notebook-document').NotebookLegacyProjectMigrationResult>;
     resolveResourceReference?(
       request: import('../shared/project-resource-reference').ResolveNotebookResourceReferenceRequest
     ): Promise<import('../shared/project-resource-reference').ResolvedProjectResourceReference>;
@@ -599,22 +598,15 @@ export interface PlatformBridge {
   entityNavigation: ClientOf<typeof entityNavigationContract> & {
     onOpen(callback: (targets: EntityNavigationTarget[]) => void): () => void;
   };
+  workTasks: import('../shared/ipc/contract').ClientOf<
+    typeof import('../shared/ipc/work-tasks.contract').workTasksContract
+  >;
   scientificObjects: import('../shared/ipc/contract').ClientOf<
     typeof import('../shared/ipc/scientific-objects.contract').scientificObjectsContract
   >;
-  fileAssociations: {
-    takePendingActivations(): Promise<FileActivationDelivery[]>;
-    materializeQuickLookPackage(
-      request: MaterializeQuickLookPackageRequest
-    ): Promise<QuickLookPackageReceipt>;
-    prepareQuickLookPackage(request: PrepareQuickLookPackageRequest): Promise<boolean>;
-    promoteQuickLookPackage(
-      request: PromoteQuickLookPackageRequest
-    ): Promise<PromoteQuickLookPackageResult>;
-    onOpenFiles(callback: (deliveries: FileActivationDelivery[]) => void): () => void;
-    queryHandlers(): Promise<FileAssociationHandlerStatus[]>;
-    requestDefault(familyId: FileAssociationFamilyId): Promise<FileAssociationDefaultRequestResult>;
-  };
+  fileAssociations: ClientOf<
+    typeof import('../shared/ipc/file-associations.contract').fileAssociationsContract
+  >;
   db: ArtifactDatabase &
     import('../shared/ipc/contract').ClientOf<
       typeof import('../shared/ipc/db.contract').dbContract
@@ -640,6 +632,9 @@ export interface PlatformBridge {
     onChanged(listener: (event: ImportReviewChanged) => void): () => void;
   };
   lims: ArtifactRegistryIO & {
+    readCommittedPrimerSource(
+      request: import('../shared/primer-artifact-revision').PrimerArtifactRevisionStateRequest
+    ): Promise<string | null>;
     readPrimerArtifactRevisionState(
       request: import('../shared/primer-artifact-revision').PrimerArtifactRevisionStateRequest
     ): Promise<import('../shared/primer-artifact-revision').PrimerArtifactRevisionState>;
@@ -748,6 +743,9 @@ export interface PlatformBridge {
     retainLegacyFileDraft(draft: LegacyFileDraft): Promise<LegacyFileDraftRetention>;
     assertFileDocumentsClean(path: string): Promise<void>;
     fileDocument(request: FileDocumentRequest): Promise<FileDocumentSnapshot>;
+    tableDocument(
+      command: import('../shared/table-document-command').TableDocumentCommand
+    ): Promise<import('../shared/table-document-command').TableDocumentCommandResult>;
     subscribeFileDocuments(listener: (snapshot: FileDocumentSnapshot) => void): () => void;
     beginWorkspaceMutation(
       workspaceRoot: string,
@@ -868,6 +866,7 @@ export interface PlatformBridge {
       request: import('../shared/local-indexed-track-authority').LocalIndexedTrackAuthorityRequest
     ): Promise<import('../shared/local-indexed-track-authority').LocalIndexedTrackAuthorityReceipt>;
     save(options: {
+      purpose?: 'edited-sequence-package';
       defaultPath?: string;
       filters?: Array<{ name: string; extensions: string[] }>;
     }): Promise<string | null>;
@@ -915,6 +914,15 @@ export interface PlatformBridge {
     ): Promise<import('@waypoint/domain-services').TrackViewCommandResult>;
   };
   molecularDocuments: MolecularDocumentsBridge;
+  comparisonSources: ClientOf<
+    typeof import('../shared/ipc/comparison-sources.contract').comparisonSourcesContract
+  >;
+  contactSources: ClientOf<
+    typeof import('../shared/ipc/contact-sources.contract').contactSourcesContract
+  >;
+  sequenceDataLayers: ClientOf<
+    typeof import('../shared/ipc/sequence-data-layers.contract').sequenceDataLayersContract
+  >;
   trackStore: TrackStoreBridge;
   referenceAssets: ReferenceAssetsBridge;
   workspace: OriginalProjectPort & {
@@ -951,9 +959,9 @@ export interface PlatformBridge {
     previewSequenceImport(
       request: SequenceImportPreviewRequest
     ): Promise<SequenceImportPreviewResult>;
-    importFileAsNewWorkspace(request: {
-      sourcePath: string;
-    }): Promise<ImportManagedWorkspaceResult>;
+    importFileAsNewWorkspace(
+      request: ImportFileAsWorkspaceRequest
+    ): Promise<ImportManagedWorkspaceResult>;
     registerImportedSequence(
       request: RegisterImportedSequenceRequest
     ): Promise<RegisterImportedSequenceResult>;
@@ -973,6 +981,11 @@ export interface PlatformBridge {
     discoverArtifacts(
       request: WorkspaceArtifactDiscoveryRequest
     ): Promise<WorkspaceArtifactDiscoveryResult>;
+    migrateLegacyProjectFiles?(request: {
+      repoPath: string;
+      mutationToken?: string;
+    }): Promise<import('../shared/workspace-git-types').WorkspaceEntityMigrationResult>;
+    onMigrationCandidatesChanged?(callback: (event: { workspaceRoot: string }) => void): () => void;
     listChildren(request: WorkspaceListChildrenRequest): Promise<WorkspaceListChildrenResult>;
     reconcileNativeRecords(request: NativeCatalogRecordReconcileRequest): Promise<number>;
     setDocumentCommandRoots(request: NativeDocumentWorkspaceRootsRequest): Promise<boolean>;
@@ -985,6 +998,7 @@ export interface PlatformBridge {
     onImportProgress(callback: (event: ImportProgressEvent) => void): () => void;
   };
   shell: {
+    savedFileSource(request:import('../shared/saved-file-source-command').SavedFileSourceRequest):Promise<import('../shared/saved-file-source-command').SavedFileSourceResult>;
     projectHistory(
       request: import('../shared/project-history').ProjectHistoryRequest
     ): Promise<import('../shared/project-history').ProjectHistoryResult>;
@@ -1021,6 +1035,9 @@ export interface PlatformBridge {
     readAssemblyAnnotationRasterV2(
       request: AssemblyAnnotationRasterReadRequestV2
     ): Promise<AssemblyAnnotationRasterReadResultV2 | null>;
+    prepareAssemblyAnnotationAppearanceV1(
+      request: import('../shared/indexed-genome').AssemblyAnnotationAppearancePrepareRequestV1
+    ): Promise<import('../shared/indexed-genome').AssemblyAnnotationAppearancePrepareResultV1>;
     readAssemblyCompiledBroadRasterManifestV1(
       request: AssemblyCompiledBroadRasterManifestRequestV1
     ): Promise<AssemblyCompiledBroadRasterManifestResultV1 | null>;
@@ -1142,6 +1159,7 @@ export interface PlatformBridge {
     setPosition(x: number, y: number): Promise<void>;
     getSize(): Promise<{ width: number; height: number }>;
     getPosition(): Promise<{ x: number; y: number }>;
+    getDisplayColorSpace(): Promise<import('../shared/ipc/window.contract').WindowDisplayColorSpace | null>;
     setZoomLevel(level: number): Promise<import('../shared/window-zoom').WindowZoomResult>;
   };
   on<C extends GenericMainSendChannel>(
@@ -1349,6 +1367,11 @@ export interface PlatformBridge {
       resolution: WorkspaceSyncConflictResolution
     ): Promise<WorkspaceSyncResolveConflictResult>;
     deleteCloudCopy(workspaceUuid: string): Promise<WorkspaceSyncDeleteCloudCopyResult>;
+    updateSelection(
+      workspaceUuid: string,
+      request: WorkspaceSyncSelectionUpdate,
+      options?: WorkspaceSyncEnableOptions
+    ): Promise<WorkspaceSyncUploadPreviewResult>;
     previewUpload(
       workspaceUuid: string,
       options?: WorkspaceSyncEnableOptions

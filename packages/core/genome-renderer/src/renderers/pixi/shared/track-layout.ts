@@ -1,10 +1,4 @@
-import {
-  canvasCdsMetrics,
-  cdsReplacementZoomPresentation,
-  cdsZoomBandCenterOffset,
-  type CdsZoomPresentation,
-  indexedSequenceRevealMetrics as computeSequenceRevealMetrics,
-} from '@waypoint/platform';
+import { canvasCdsMetrics, cdsReplacementZoomPresentation, cdsZoomBandCenterOffset, type CdsZoomPresentation, indexedSequenceRevealMetrics as computeSequenceRevealMetrics } from '@waypoint/sequence-utils/rendering';
 
 import type { OverlayLayoutBands, OverlayTrack } from '../overlays/overlay-track';
 import type { Genome, RenderState } from '../../../types';
@@ -66,6 +60,8 @@ export interface UnifiedLayoutInputs {
   viewportHeight: number;
 
   topOffsetMin?: number;
+
+  annotationTopReservePx?: number;
 
   bottomReserve?: number;
 
@@ -891,7 +887,7 @@ export function computeUnifiedLayout(inputs: UnifiedLayoutInputs): UnifiedLayout
   });
   const belowHeights = below.map((o) => o.computeHeight(genome, state, pixelsPerBp) * compactScale);
 
-  let y = 0;
+  let y = Math.max(0, inputs.annotationTopReservePx ?? 0);
 
   const abovePlaced = placeUnifiedLayoutAboveSlots({
     y,

@@ -11,6 +11,7 @@ import { useLaneContractStore } from '../lane-contract-store';
 import { trackViewFixture } from '../../../shared/track-view-fixture';
 import type { TrackViewDocument } from '../../../shared/track-view';
 import { trackViewReference } from '../open-track-view';
+import { getTrackViewControl } from '../track-view-control';
 import { laneFromIndexedGenomeDataTrack } from '../ucsc-track-persistence';
 import * as persistedDataTracks from './usePersistedUcscTracks';
 import * as persistedBamTracks from './usePersistedBamTracks';
@@ -888,7 +889,7 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     expect(menu).toHaveTextContent('Copy Translation');
     expect(menu).toHaveTextContent('Add Annotation');
 
-    fireEvent.mouseDown(screen.getByRole('button', { name: 'Add Annotation' }));
+    fireEvent.mouseDown(screen.getByRole('menuitem', { name: 'Add Annotation' }));
     expect(await screen.findByTestId('indexed-annotation-dialog')).toBeInTheDocument();
     fireEvent.change(screen.getByTestId('add-name-input'), {
       target: { value: 'reviewed locus' },
@@ -933,7 +934,7 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
       });
     };
     openOverlayMenu();
-    fireEvent.mouseDown(await screen.findByRole('button', { name: 'Edit Annotation' }));
+    fireEvent.mouseDown(await screen.findByRole('menuitem', { name: 'Edit Annotation' }));
     fireEvent.change(screen.getByTestId('edit-name-input'), {
       target: { value: 'renamed locus' },
     });
@@ -949,7 +950,7 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     });
 
     openOverlayMenu();
-    fireEvent.mouseDown(await screen.findByRole('button', { name: 'Delete Annotation' }));
+    fireEvent.mouseDown(await screen.findByRole('menuitem', { name: 'Delete Annotation' }));
     await waitFor(() => {
       const location = useCanvasStore.getState().findTab('sequence', tab.entityId);
       const current = location
@@ -986,7 +987,7 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
         highlightRange: [10, 14],
       });
     });
-    fireEvent.mouseDown(await screen.findByRole('button', { name: 'Copy Sequence' }));
+    fireEvent.mouseDown(await screen.findByRole('menuitem', { name: 'Copy Sequence' }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('AACCG'));
     expect(mockGetSequence).toHaveBeenCalledWith(
@@ -1086,7 +1087,7 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     };
 
     openCdsMenu();
-    fireEvent.mouseDown(await screen.findByRole('button', { name: /Copy CDS Translation/ }));
+    fireEvent.mouseDown(await screen.findByRole('menuitem', { name: /Copy CDS Translation/ }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('MMM'));
     expect(mockGetFeatureDetailsByManifest).toHaveBeenCalledWith(
       expect.objectContaining({ chrom: 'chr11' }),
@@ -1094,7 +1095,9 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     );
 
     openCdsMenu();
-    fireEvent.mouseDown(await screen.findByRole('button', { name: /Create amino acid sequence/ }));
+    fireEvent.mouseDown(
+      await screen.findByRole('menuitem', { name: /Create amino acid sequence/ })
+    );
     const proteinDialog = await screen.findByTestId('create-amino-acid-sequence-dialog');
     expect(proteinDialog).toHaveTextContent('MMM');
     await waitFor(() =>
@@ -1206,15 +1209,15 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     };
 
     openTranscriptMenu();
-    fireEvent.mouseDown(await screen.findByRole('button', { name: /Copy transcript DNA/ }));
+    fireEvent.mouseDown(await screen.findByRole('menuitem', { name: /Copy transcript DNA/ }));
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('ATGTTA'));
 
     openTranscriptMenu();
-    fireEvent.mouseDown(await screen.findByRole('button', { name: /Copy transcript RNA/ }));
+    fireEvent.mouseDown(await screen.findByRole('menuitem', { name: /Copy transcript RNA/ }));
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('AUGUUA'));
 
     openTranscriptMenu();
-    fireEvent.mouseDown(await screen.findByRole('button', { name: /Choose isoform/ }));
+    fireEvent.mouseDown(await screen.findByRole('menuitem', { name: /Choose isoform/ }));
     const sibling = await screen.findByRole('radio', { name: /Isoform 2/ });
     fireEvent.click(sibling);
     fireEvent.click(screen.getByRole('button', { name: 'Copy RNA' }));
@@ -2203,7 +2206,101 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     expect(mockInstallHostedReference).not.toHaveBeenCalled();
   });
 
-  it('keeps a restored pending local failure non-visual when durable status is missing', async () => {
+  it.each(['missing', 'ready'] as const)(
+    'repairs an inherited local reference with %s durable preparation status and preserves the open view',
+    async (durableStatus) => {
+      const tab = freshAssemblyIndexedTab();
+      tab.initialAnnotationMapperPolicy = { isoformMode: 'expanded', laneLimit: 12 };
+      tab.viewState = { indexedViewport: { start0: 1_809_290_000, end0: 1_809_316_612 } };
+      tab.indexedGenome = {
+        ...tab.indexedGenome!,
+        assemblySourceReadiness: 'ready',
+        assemblyAnnotationProductsReadiness: 'pending',
+        assemblySearchReadiness: 'pending',
+      };
+      const prepared = referenceAssemblyById('grch38');
+      if (!prepared) throw new Error('Missing GRCh38 catalog fixture');
+      const repair = createDeferred<{ status: 'ready'; entry: typeof prepared }>();
+      let productsReady = false;
+      mockListLocalReferences.mockResolvedValue([prepared]);
+      mockGetLocalPreparationStatus.mockResolvedValue(
+        durableStatus === 'missing'
+          ? null
+          : {
+              assemblyId: 'grch38',
+              status: 'ready',
+              phase: 'ready',
+              label: 'GRCh38 is ready',
+              updatedAtMs: 1,
+            }
+      );
+      mockRetryLocalReference.mockReturnValue(repair.promise);
+      mockReadAssemblyAnnotationProductSetInventory.mockImplementation(async () =>
+        productsReady
+          ? {
+              status: 'ready',
+              sourceFingerprint: 'a'.repeat(24),
+              inventoryFingerprint: 'b'.repeat(64),
+              trackTypes: ['mRNA'],
+            }
+          : { status: 'unavailable' }
+      );
+      mockReadTextFile.mockResolvedValue(
+        JSON.stringify({
+          contract: 'reference-asset-publication.v1',
+          assetCacheKey: prepared.assetCacheKey,
+          publicationId: 'local-repaired-generation',
+          sourceMaterializationFingerprint: 'c'.repeat(64),
+          publishedAtMs: 6,
+        })
+      );
+
+      resetCanvasStore(tab);
+      render(<StoredIndexedGenomeTab entityId="assembly:grch38" />);
+
+      await waitFor(() => expect(mockRetryLocalReference).toHaveBeenCalledOnce(), {
+        timeout: 3_000,
+      });
+      expect(mockRetryLocalReference).toHaveBeenCalledWith({
+        operationId: expect.any(String),
+        assemblyId: 'grch38',
+        themeMode: 'light',
+      });
+      const changedViewport = { start0: 2_187_888_242, end0: 2_296_636_214 };
+      act(() => {
+        useCanvasStore.getState().updateTab('main', tab.id, {
+          isDirty: true,
+          viewState: { indexedViewport: changedViewport },
+        });
+      });
+      productsReady = true;
+      repair.resolve({ status: 'ready', entry: prepared });
+
+      await waitFor(() =>
+        expect(useCanvasStore.getState().panels.main.tabs[0].indexedGenome).toMatchObject({
+          assemblySourceReadiness: 'ready',
+          assemblyAnnotationProductsReadiness: 'ready',
+          assemblySearchReadiness: 'ready',
+          assemblyAssetGeneration: { inventoryFingerprint: 'b'.repeat(64) },
+        })
+      );
+      expect(useCanvasStore.getState().panels.main.tabs[0]).toMatchObject({
+        id: tab.id,
+        entityId: tab.entityId,
+        isDirty: true,
+        viewState: { indexedViewport: changedViewport },
+        initialAnnotationMapperPolicy: { isoformMode: 'expanded', laneLimit: 12 },
+      });
+      expect(
+        screen.queryByTestId('hosted-reference-background-preparation')
+      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId('hosted-reference-background-retry')).not.toBeInTheDocument();
+      expect(mockRetryLocalReference).toHaveBeenCalledOnce();
+      expect(mockInstallHostedReference).not.toHaveBeenCalled();
+    }
+  );
+
+  it('keeps annotation products pending when an inherited local repair fails', async () => {
     const tab = freshAssemblyIndexedTab();
     tab.indexedGenome = {
       ...tab.indexedGenome!,
@@ -2211,20 +2308,9 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
       assemblyAnnotationProductsReadiness: 'pending',
       assemblySearchReadiness: 'pending',
     };
-    const prepared = referenceAssemblyById('grch38');
-    if (!prepared) throw new Error('Missing GRCh38 catalog fixture');
-    mockListLocalReferences.mockResolvedValue([prepared]);
     mockGetLocalPreparationStatus.mockResolvedValue(null);
-    mockRetryLocalReference.mockResolvedValue({ status: 'ready', entry: prepared });
-    mockReadTextFile.mockResolvedValue(
-      JSON.stringify({
-        contract: 'reference-asset-publication.v1',
-        assetCacheKey: prepared.assetCacheKey,
-        publicationId: 'local-interrupted-generation',
-        sourceMaterializationFingerprint: 'c'.repeat(64),
-        publishedAtMs: 6,
-      })
-    );
+    mockRetryLocalReference.mockRejectedValue(new Error('The prepared source identity changed.'));
+    mockReadAssemblyAnnotationProductSetInventory.mockResolvedValue({ status: 'unavailable' });
 
     resetCanvasStore(tab);
     render(<StoredIndexedGenomeTab entityId="assembly:grch38" />);
@@ -2235,9 +2321,11 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
         'failed'
       )
     );
-    expect(screen.queryByTestId('hosted-reference-background-preparation')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('hosted-reference-background-retry')).not.toBeInTheDocument();
-    expect(mockRetryLocalReference).not.toHaveBeenCalled();
+    expect(useCanvasStore.getState().panels.main.tabs[0].indexedGenome).toMatchObject({
+      assemblyAnnotationProductsReadiness: 'pending',
+      assemblySearchReadiness: 'pending',
+    });
+    expect(mockRetryLocalReference).toHaveBeenCalledOnce();
     expect(mockInstallHostedReference).not.toHaveBeenCalled();
   });
 
@@ -3668,6 +3756,89 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     });
   });
 
+  it('lets drawing finish before saving the settled viewport and flushes on page hide', async () => {
+    const tab = assemblyIndexedTab();
+    resetCanvasStore(tab);
+    render(<IndexedGenomeTab tab={tab} />);
+    await waitForSessionSubscription();
+    act(() => emitPlatformEvent('genome:sessionUpdated', readySessionUpdate(tab.indexedGenome!)));
+    await waitFor(() => expect(viewerState.props).not.toBeNull());
+    act(() => window.dispatchEvent(new Event('pagehide')));
+
+    const idle = vi.fn<() => void>();
+    const requestIdle = vi.fn((callback: () => void) => {
+      idle.mockImplementation(callback);
+      return 31;
+    });
+    const cancelIdle = vi.fn();
+    vi.stubGlobal('requestIdleCallback', requestIdle);
+    vi.stubGlobal('cancelIdleCallback', cancelIdle);
+    const stored = () => useCanvasStore.getState().panels.main.tabs[0].viewState?.indexedViewport;
+    const move = viewerState.props!.onViewportRangeChange as (range: {
+      start: number;
+      end: number;
+    }) => void;
+    const original = stored();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      act(() => move({ start: 12000, end: 18000 }));
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+      expect(stored()).toEqual(original);
+      expect(requestIdle).toHaveBeenCalledWith(expect.any(Function), { timeout: 120 });
+      act(() => move({ start: 15000, end: 21000 }));
+      expect(cancelIdle).toHaveBeenCalledWith(31);
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+      expect(stored()).toEqual(original);
+      act(() => idle());
+      expect(stored()).toEqual({ start0: 15000, end0: 21000 });
+      act(() => move({ start: 8000, end: 14000 }));
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+      act(() => window.dispatchEvent(new Event('pagehide')));
+      expect(stored()).toEqual({ start0: 8000, end0: 14000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('captures the current camera before deferred viewport publication', async () => {
+    const tab = assemblyIndexedTab();
+    resetCanvasStore(tab);
+    render(<StoredIndexedGenomeTab entityId={tab.entityId} />);
+    await waitForSessionSubscription();
+    act(() => emitPlatformEvent('genome:sessionUpdated', readySessionUpdate(tab.indexedGenome!)));
+    await waitFor(() => expect(viewerState.props).not.toBeNull());
+    act(() => {
+      (viewerState.props?.onVisibleAnnotationTypesChange as (types: Set<string>) => void)(
+        new Set()
+      );
+      (viewerState.props?.onAnnotationTrackOrderChange as (order: string[]) => void)([]);
+      (viewerState.props?.onViewportRangeChange as (range: { start: number; end: number }) => void)(
+        { start: 0, end: 600_000 }
+      );
+    });
+    const control = getTrackViewControl(tab.id);
+    await waitFor(() =>
+      expect(control?.inspect().document.viewport).toEqual({ start0: 0, end0: 600_000 })
+    );
+
+    let immediatelyCaptured: unknown;
+    act(() => {
+      (viewerState.props?.onCameraSample as (range: { start: number; end: number }) => void)({
+        start: 60_000,
+        end: 64_000,
+      });
+      immediatelyCaptured = control?.inspect().document.viewport;
+    });
+
+    expect(immediatelyCaptured).toEqual({ start0: 60_000, end0: 64_000 });
+  });
+
   it.each([-1, 1])(
     'persists exact genome coordinates after floating-point camera readback (direction %s)',
     async (direction) => {
@@ -3846,6 +4017,64 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     }
   );
 
+  it('remounts at the retained draft viewport and applies a later explicit restore', async () => {
+    const command = {
+      id: 'opened-view',
+      viewport: { kind: 'assembly-range' as const, start0: 100_000, end0: 102_000 },
+      annotationPolicy: { isoformMode: 'canonical' as const, laneLimit: null },
+      visibleAnnotationTrackIds: ['gene'],
+      orderedAnnotationTrackIds: ['gene'],
+    };
+    const tab: Tab = {
+      ...assemblyIndexedTab(),
+      isDirty: true,
+      viewState: {
+        indexedViewport: { start0: 200_000, end0: 203_000 },
+        indexedAnnotationDraft: {
+          id: command.id,
+          orderedAnnotationTrackIds: ['exon', 'gene'],
+          visibleAnnotationTrackIds: ['exon'],
+          annotationPolicy: { isoformMode: 'expanded', laneLimit: 3 },
+        },
+        indexedGenomeViewRestoreCommand: command,
+      },
+    };
+    resetCanvasStore(tab);
+    const ui = render(<IndexedGenomeTab tab={tab} />);
+    await waitForSessionSubscription();
+    act(() => emitPlatformEvent('genome:sessionUpdated', readySessionUpdate(tab.indexedGenome!)));
+    await waitFor(() =>
+      expect(viewerState.props?.targetViewport).toMatchObject({ start: 200_000, end: 203_000 })
+    );
+    expect(viewerState.props?.annotationVisibilityCommand).toMatchObject({
+      orderedTrackIds: ['exon', 'gene'],
+      visibleTrackIds: ['exon'],
+    });
+    expect(viewerState.props?.annotationMapperPolicy).toEqual({
+      isoformMode: 'expanded',
+      laneLimit: 3,
+    });
+    ui.rerender(
+      <IndexedGenomeTab
+        tab={{
+          ...tab,
+          viewState: {
+            ...tab.viewState,
+            indexedGenomeViewRestoreCommand: { ...command, id: 'explicit-restore' },
+          },
+        }}
+      />
+    );
+    await waitFor(() =>
+      expect(viewerState.props?.targetViewport).toMatchObject({ start: 100_000, end: 102_000 })
+    );
+    expect(viewerState.props?.annotationVisibilityCommand).toMatchObject({
+      orderedTrackIds: ['gene'],
+      visibleTrackIds: ['gene'],
+    });
+    expect(viewerState.props?.annotationMapperPolicy).toEqual(command.annotationPolicy);
+  });
+
   it('formats the coordinate field after restoring a portable view', async () => {
     const tab: Tab = {
       ...assemblyIndexedTab(),
@@ -4006,5 +4235,32 @@ describe('IndexedGenomeTab loading screen — phase transitions', () => {
     });
     expect(screen.getByText(/Couldn't open chr11/)).toBeInTheDocument();
     expect(screen.getByText(userMessage('tracks.loadFailed'))).toBeInTheDocument();
+  });
+  it('does not demote a ready current session when a delayed preparing event arrives', async () => {
+    const tab = reopenIndexedTab();
+    resetCanvasStore(tab);
+    render(<IndexedGenomeTab tab={tab} />);
+    await waitForSessionSubscription();
+    act(() => {
+      emitPlatformEvent('genome:sessionUpdated', readySessionUpdate(tab.indexedGenome!));
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId('indexed-genome-loading')).not.toBeInTheDocument()
+    );
+    act(() => {
+      const ready = readySessionUpdate(tab.indexedGenome!);
+      emitPlatformEvent('genome:sessionUpdated', {
+        ...ready,
+        prepareStatus: 'preparing',
+        prepareLoadPhase: 'indexing',
+        shell: { ...ready.shell, openReady: false },
+      });
+    });
+    expect(screen.queryByTestId('indexed-genome-loading')).not.toBeInTheDocument();
+    expect(screen.getByTestId('indexed-genome-tab')).toHaveAttribute(
+      'data-session-open-ready',
+      'true'
+    );
+    expect(screen.getByLabelText('Go to coordinate')).toBeEnabled();
   });
 });

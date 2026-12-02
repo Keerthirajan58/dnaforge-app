@@ -1,3 +1,4 @@
+import { retainSequencePackage } from '../retain-sequence-package';
 import { listWorkspaceRootStatus, relinkWorkspaceRoot } from '../workspace-root-recovery';
 import { acquireWorkspaceSyncMutationLease } from '../workspace-sync-mutation-lease';
 import { assertWorkspaceMigrationActionsSettled } from '../workspace-migration-admission';
@@ -10,8 +11,19 @@ import { looseSequenceFilesContract } from '../../shared/ipc/loose-sequence-file
 import { app } from 'electron';
 import { resolveAppCreatedSampleWorkspaceSource } from '../sample-workspaces/factory';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import {
+  MANAGED_WORKSPACE_MARKER,
+  BENCHLING_MIGRATION_WORKSPACE_MARKER,
+} from '../../shared/workspace-git-types';
 import { basename, dirname, join } from 'node:path';
-import { assertSafePath, withSafeWritablePath, withSafeWritablePaths } from './path-allowlist';
+import {
+  assertSafePath,
+  assertSafeWritablePath,
+  withSafeWritablePath,
+  withSafeWritablePaths,
+} from './path-allowlist';
+import { admitFileImportSource } from '../selected-preview-files';
 import { resolveSelectedLocalFilePath } from '../local-indexed-track-authority';
 import { getDb } from './database';
 import {
@@ -29,6 +41,7 @@ import {
   importFileAsNewManagedWorkspace,
   importContentIntoWorkspaceRoot,
   importFileIntoWorkspaceRoot,
+  isSourceDocumentImport,
   importFolderIntoWorkspaceRoot,
   importIntoManagedWorkspaceRepo,
   importSequenceContentIntoWorkspaceRoot,
@@ -37,12 +50,18 @@ import {
 import {
   collectManagedCatalogHeadIndex,
   collectManagedHeadIndex,
+  collectWorkspaceEntityMigrations,
 } from '../workspace-git/head-index';
 import {
   convertLooseSequenceFile,
   inspectLooseSequenceFile,
 } from '../workspace-git/convert-tree-to-packages';
-import { withManagedWorkspaceMutationLock } from '../workspace-git';
+import {
+  withManagedWorkspaceMutationLock,
+  resolveHeadCommit,
+  commitOwnedPathsIfDirty,
+  hasActiveQuickLookPromotion,
+} from '../workspace-git';
 import { previewImportDedup } from '../workspace-git/import-dedup-preview';
 import { previewImportedSequencePackages } from '../workspace-git/sequence-package-import';
 import {
@@ -62,6 +81,7 @@ import type {
   CreateEmptyWorkspaceResult,
   ImportContentRequest,
   ImportFileRequest,
+  ImportFileAsWorkspaceRequest,
   ImportManagedWorkspaceRequest,
   ImportSequenceContentRequest,
   ManagedWorkspaceLargeFile,
@@ -76,7 +96,10 @@ import {
   withDeclaredWorkspaceMutation,
   workspaceMutationRootIdentity,
 } from '../workspace-sync-mutation-lease';
-import { acceptedScientificResourceIds } from '../scientific-strain-authority';
+import {
+  captureSequenceMigrationAdmission,
+  canAutomaticallyMigrateWorkspace,
+} from '../workspace-git/sequence-migration-admission';
 import { withDeclaredRendererWorkspaceMutation } from './workspace-mutation-authority';
 import { validateManagedCatalogHeadIndexRequest } from '../../shared/managed-catalog-head-request';
 import {
@@ -85,7 +108,7 @@ import {
 } from '../../shared/large-file-import-dialog';
 import { workspaceContract } from '../../shared/ipc/workspace.contract';
 import { admitProjectRootInMain, resolveProjectRootInMain } from '../project-filesystem-authority';
-import { isPathInsideBoundary } from '../../shared/path-boundary';
+import { isPathInsideBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import { withRendererDatabaseStatementWhenReady } from '../workspace-sync-database-fence';
 
 export function emptyWorkspaceRootDir(): string {
@@ -127,6 +150,15 @@ async function resolveSequenceImportSource(sourcePath: string): Promise<string> 
   }
 }
 
+function createCleanMigrationPaths() {
+  let flushed: Promise<void> | undefined;
+  return async <T>(paths: readonly string[], operation: () => Promise<T>): Promise<T> => {
+    flushed ??= nativeDocuments.flushDirtyDocumentClients();
+    await flushed;
+    return nativeDocuments.fileDocuments.withCleanPaths(paths, operation);
+  };
+}
+
 export function registerWorkspaceGitHandlers(): void {
   handleGroup(looseSequenceFilesContract, {
     inspect: async (_event, request) => {
@@ -136,32 +168,127 @@ export function registerWorkspaceGitHandlers(): void {
       });
       return inspectLooseSequenceFile(workspaceRoot, join(sourceDir, basename(request.sourcePath)));
     },
-    convert: async (_event, request) =>
-      withSafeWritablePaths(
+    convert: async (_event, request) => {
+      const [candidateWorkspaceRoot, candidateSourceDir] = await withSafeWritablePaths(
         [
           { path: request.workspaceRoot, options: { requireAbsolute: true } },
           { path: dirname(request.sourcePath), options: { requireAbsolute: true } },
         ],
-        ([workspaceRoot, sourceDir]) => {
-          const sourcePath = join(sourceDir, basename(request.sourcePath));
-          return withDeclaredWorkspaceMutation(
-            getDb(),
-            workspaceRoot,
-            [workspaceRoot, sourcePath],
-            () =>
-              withManagedWorkspaceMutationLock(workspaceRoot, () =>
-                convertLooseSequenceFile(workspaceRoot, sourcePath, {
+        async (paths) => paths
+      );
+      const candidateSourcePath = join(candidateSourceDir, basename(request.sourcePath));
+      return withDeclaredWorkspaceMutation(
+        getDb(),
+        candidateWorkspaceRoot,
+        [candidateWorkspaceRoot, candidateSourcePath],
+        () =>
+          withSafeWritablePaths(
+            [
+              { path: request.workspaceRoot, options: { requireAbsolute: true } },
+              { path: dirname(request.sourcePath), options: { requireAbsolute: true } },
+            ],
+            ([workspaceRoot, sourceDir]) => {
+              const sourcePath = join(sourceDir, basename(request.sourcePath));
+              return withManagedWorkspaceMutationLock(workspaceRoot, async () => {
+                const db = getDb();
+                const admission = captureSequenceMigrationAdmission(db, workspaceRoot, {
+                  requireWritable: true,
+                });
+                if (request.automatic && admission.workspaceId === null)
+                  throw new Error('Automatic conversion requires an active owning project.');
+                const managed = [
+                  MANAGED_WORKSPACE_MARKER,
+                  BENCHLING_MIGRATION_WORKSPACE_MARKER,
+                ].some((marker) => existsSync(join(workspaceRoot, marker)));
+                const expectedHead =
+                  request.automatic && managed ? await resolveHeadCommit(workspaceRoot) : null;
+                if (request.automatic && hasActiveQuickLookPromotion(workspaceRoot))
+                  return {
+                    converted: false,
+                    packageRoots: [],
+                    reason: 'This project is not ready to convert the file. It was left unchanged.',
+                    disposition: 'blocked' as const,
+                  };
+                const result = await convertLooseSequenceFile(workspaceRoot, sourcePath, {
+                  ...(request.automatic ? admission : {}),
+                  automatic: request.automatic,
                   confirmedDnaSourceSha256: request.confirmedDnaSourceSha256,
                   confirmedNucleicAcid: request.confirmedNucleicAcid,
                   confirmedRecoverySourceSha256: request.confirmedRecoverySourceSha256,
-                  packageIdForPath: (path) => catalogSequenceIdForPath(getDb(), path),
-                })
-              )
-          );
-        }
-      ),
+                  packageIdForPath: (path) => catalogSequenceIdForPath(db, path),
+                  withCleanPaths: createCleanMigrationPaths(),
+                });
+                for (const packageRoot of result.packageRoots)
+                  await retainSequencePackage(
+                    db,
+                    { workspaceRoot, packageRoot },
+                    undefined,
+                    admission.assertCurrent
+                  );
+                if (request.automatic && result.converted && expectedHead) {
+                  admission.assertCurrent();
+                  const paths = result.mutatedGitFiles ?? [];
+                  await commitOwnedPathsIfDirty(
+                    workspaceRoot,
+                    'reconcile: migrate opened sequence',
+                    {
+                      expectedHead,
+                      paths,
+                      forceInclude: paths,
+                      expectedContentSha256: result.expectedContentSha256,
+                    }
+                  );
+                }
+                return {
+                  converted: result.converted,
+                  packageRoots: result.packageRoots,
+                  reason: result.reason,
+                  disposition: result.disposition,
+                };
+              });
+            }
+          )
+      );
+    },
   });
   handleGroup(workspaceContract, {
+    migrateLegacyProjectFiles: async (event, request) => {
+      const candidateRepoPath = await withSafeWritablePath(
+        request.repoPath,
+        async (repoPath) => repoPath,
+        { requireAbsolute: true }
+      );
+      return withDeclaredRendererWorkspaceMutation({
+        db: getDb(),
+        ownerId: event.sender.id,
+        workspaceRoot: candidateRepoPath,
+        mutationPaths: [candidateRepoPath],
+        mutationToken: request.mutationToken,
+        operation: () =>
+          withSafeWritablePath(
+            request.repoPath,
+            (repoPath) =>
+              withManagedWorkspaceMutationLock(repoPath, async () => {
+                const db = getDb();
+                const admission = captureSequenceMigrationAdmission(db, repoPath, {
+                  requireWritable: true,
+                });
+                if (admission.workspaceId === null)
+                  throw new Error('Automatic migration requires an active owning project.');
+                const migrated = await collectWorkspaceEntityMigrations(repoPath, {
+                  ...admission,
+                  packageIdForPath: (path) => catalogSequenceIdForPath(db, path),
+                  withCleanPaths: createCleanMigrationPaths(),
+                });
+                return {
+                  healedFileCount: migrated.healedFileCount,
+                  migrationIssues: migrated.migrationIssues,
+                };
+              }),
+            { requireAbsolute: true }
+          ),
+      });
+    },
     rootStatus: async () => listWorkspaceRootStatus(getDb()),
     relinkRoot: async (_event, request) => {
       await assertSafePath(request.selectedPath);
@@ -251,16 +378,18 @@ export function registerWorkspaceGitHandlers(): void {
       };
     },
     importFile: async (_event, request: ImportFileRequest) => {
-      await assertSafePath(request.sourcePath);
+      const admitted = await admitFileImportSource(request, assertSafePath);
+      const deps = { db: getDb(), managedRootDir: managedRootDir() };
+      if (
+        isSourceDocumentImport(admitted) &&
+        (!admitted.dedup || admitted.dedup.mode === 'keep-both')
+      ) {
+        const targetRoot = await assertSafeWritablePath(request.targetRoot);
+        return importFileIntoWorkspaceRoot({ ...admitted, targetRoot }, deps);
+      }
       return withSafeWritablePath(request.targetRoot, (targetRoot) =>
-        withDeclaredWorkspaceMutation(getDb(), targetRoot, [targetRoot], () =>
-          importFileIntoWorkspaceRoot(
-            { ...request, targetRoot },
-            {
-              db: getDb(),
-              managedRootDir: managedRootDir(),
-            }
-          )
+        withDeclaredWorkspaceMutation(deps.db, targetRoot, [targetRoot], (mutationLease) =>
+          importFileIntoWorkspaceRoot({ ...admitted, targetRoot }, { ...deps, mutationLease })
         )
       );
     },
@@ -303,9 +432,9 @@ export function registerWorkspaceGitHandlers(): void {
         )
       );
     },
-    importFileAsNewWorkspace: async (_event, request: { sourcePath: string }) => {
-      await assertSafePath(request.sourcePath);
-      return importFileAsNewManagedWorkspace(request.sourcePath, {
+    importFileAsNewWorkspace: async (_event, request: ImportFileAsWorkspaceRequest) => {
+      const admitted = await admitFileImportSource(request, assertSafePath);
+      return importFileAsNewManagedWorkspace(admitted, {
         db: getDb(),
         managedRootDir: managedRootDir(),
       });
@@ -360,9 +489,20 @@ export function registerWorkspaceGitHandlers(): void {
       withSafeWritablePath(
         request.repoPath,
         (repoPath) =>
-          withDeclaredWorkspaceMutation(getDb(), repoPath, [repoPath], () =>
-            collectManagedHeadIndex(repoPath)
-          ),
+          withDeclaredWorkspaceMutation(getDb(), repoPath, [repoPath], () => {
+            const db = getDb();
+            const healWorkingTree = canAutomaticallyMigrateWorkspace(db, repoPath);
+            const admission = captureSequenceMigrationAdmission(db, repoPath, {
+              requireWritable: healWorkingTree,
+            });
+            return collectManagedHeadIndex(repoPath, {
+              ...admission,
+              healWorkingTree,
+              ownedMigrationCommit: admission.enrolled,
+              packageIdForPath: (path) => catalogSequenceIdForPath(db, path),
+              withCleanPaths: createCleanMigrationPaths(),
+            });
+          }),
         { requireAbsolute: true }
       ),
     indexManagedCatalogHead: async (event, request: ManagedCatalogHeadIndexRequest) => {
@@ -378,21 +518,18 @@ export function registerWorkspaceGitHandlers(): void {
             mutationToken: request.mutationToken,
             operation: () => {
               const db = getDb();
-              const root = workspaceMutationRootIdentity(repoPath);
-              const workspaces = db
-                .prepare(
-                  'SELECT id,path FROM workspaces WHERE archived_at IS NULL AND trashed_at IS NULL'
-                )
-                .all() as { id: number; path: string }[];
-              const enrolled = workspaces.some(
-                (workspace) =>
-                  workspaceMutationRootIdentity(workspace.path) === root &&
-                  acceptedScientificResourceIds(db, workspace.id).size > 0
-              );
+              const healWorkingTree =
+                request.healWorkingTree !== false && canAutomaticallyMigrateWorkspace(db, repoPath);
+              const admission = captureSequenceMigrationAdmission(db, repoPath, {
+                requireWritable: healWorkingTree,
+              });
 
               return collectManagedCatalogHeadIndex(repoPath, request.preserveRelPaths, {
-                healWorkingTree: enrolled ? false : request.healWorkingTree,
+                ...admission,
+                healWorkingTree,
+                ownedMigrationCommit: admission.enrolled,
                 packageIdForPath: (path) => catalogSequenceIdForPath(db, path),
+                withCleanPaths: createCleanMigrationPaths(),
               });
             },
           });
@@ -402,7 +539,12 @@ export function registerWorkspaceGitHandlers(): void {
     },
     discoverArtifacts: async (_event, request: WorkspaceArtifactDiscoveryRequest) => {
       await assertSafePath(request.rootPath);
-      return discoverWorkspaceArtifacts(request);
+      const admission = captureSequenceMigrationAdmission(getDb(), request.rootPath);
+      const result = await discoverWorkspaceArtifacts(request, {
+        activeAcceptedPaths: admission.activeAcceptedPaths,
+      });
+      admission.assertCurrent();
+      return result;
     },
     purgeTrashed: async (_event, request: { repoUuid: string }) => {
       const db = getDb();

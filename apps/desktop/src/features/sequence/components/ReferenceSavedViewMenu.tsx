@@ -1,7 +1,7 @@
 import { toUserMessage } from '@waypoint/user-messages';
 import { useEffect, useState } from 'react';
 import { platform } from '../../../platform';
-import type { LimsEntity } from '../../../shared/lims';
+import type { LimsEntity } from '@waypoint/scientific-artifacts/shared/lims';
 import { LIMS_ENTITY_QUERY_HARD_MAX } from '../../../shared/lims-registry';
 import { requestRegistryOpen, subscribeRegistryChanged } from '../../../shared/registry-events';
 
@@ -81,7 +81,7 @@ export function ReferenceSavedViewMenu({
           <h4 className="px-2 py-1.5 text-xs font-semibold text-fg-muted">Saved views</h4>
           <ul>
             {views.map((view) => (
-              <li key={view.id} className="flex items-center gap-2 rounded hover:bg-bg">
+              <li key={view.id} className="flex items-center gap-2 rounded wp-interactive">
                 <button
                   type="button"
                   data-testid={`reference-saved-view-${view.id}`}

@@ -4,8 +4,8 @@ import type {
   MolecularCatalogLoaded,
   MolecularCatalogRegisterInput,
 } from '../../shared/molecular-catalog';
-import { openDocument } from '../document-opening/public/open-document';
-import type { Structure3dAttrs } from '../page/public/embeds/structure3d/types';
+import { openDocument } from '../document-opening/open-document';
+import type { Structure3dAttrs } from '../page/embeds/structure3d/types';
 
 const loads = new Map<string, Promise<MolecularCatalogLoaded>>();
 export const MOLECULAR_CATALOG_CHANGED = 'waypoint:molecular-catalog-changed';
@@ -93,7 +93,7 @@ export function useCatalogCoordinates(ref: Structure3dAttrs['catalogSource']) {
               data:
                 loaded.observation.format === 'bcif'
                   ? loaded.bytes
-                  : new TextDecoder('utf-8', { fatal: true }).decode(loaded.bytes),
+                  : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(loaded.bytes),
               format: loaded.observation.format === 'pdb' ? 'pdb' : 'mmcif',
             });
         })

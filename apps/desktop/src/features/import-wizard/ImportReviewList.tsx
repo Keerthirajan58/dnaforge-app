@@ -1,13 +1,13 @@
 import { toUserMessage, userMessage, renderUserMessage } from '@waypoint/user-messages';
 import type { NucleicAcid } from '@waypoint/sequence-utils';
 import { useState, type RefObject } from 'react';
-import type { ImportItem } from '../workspace-loader/public/import-wizard-state';
+import type { ImportItem } from '../workspace-loader/import-wizard-state';
 import {
   importItemSourcePath,
   isImportableItem,
-} from '../workspace-loader/public/import-wizard-state';
+} from '../workspace-loader/import-wizard-state';
 import type { WizardAction } from './wizard-reducer';
-import type { ImportDestination } from '../workspace-loader/public/resolve-import-destination';
+import type { ImportDestination } from '../workspace-loader/resolve-import-destination';
 import { importReadiness } from './import-readiness';
 import { ImportItemExplanation } from './ImportItemReadiness';
 import { DedupControls } from './DedupControls';
@@ -26,6 +26,7 @@ const BLOCK_LABELS = {
   non_dna_content: userMessage('import.label.non-dna-content'),
   lossless_conversion_blocked: userMessage('import.label.lossless-conversion-blocked'),
   source_too_large: userMessage('import.label.source-too-large'),
+  automatic_split_required: userMessage('import.label.automatic-split-required'),
   record_name_conflict: userMessage('import.label.record-name-conflict'),
 } as const;
 
@@ -174,8 +175,10 @@ export function ImportReviewList({
               <td className="min-w-0 px-2 py-2">
                 <div className="flex min-h-10 min-w-0 items-center gap-2">
                   <FileTypeIcon
-                    category={getFileIconCategory(name)}
-                    className="h-4 w-4 shrink-0 text-fg-muted"
+                    category={getFileIconCategory(source)}
+                    path={source}
+                    molecule={item.confirmedNucleicAcid}
+                    className="h-4 w-4 shrink-0"
                   />
                   <span className="truncate text-fg" title={name}>
                     {name}
@@ -208,7 +211,7 @@ export function ImportReviewList({
                 {canConfirmDna && (
                   <button
                     type="button"
-                    className="ml-6 mt-2 rounded border border-border px-2 py-1 text-xs text-fg hover:bg-bg-muted disabled:opacity-40"
+                    className="ml-6 mt-2 rounded border border-border px-2 py-1 text-xs text-fg wp-interactive disabled:opacity-40"
                     disabled={confirmingDnaSources?.has(source)}
                     onClick={() => onConfirmDnaIdentity?.(item, 'dna')}
                   >
@@ -222,7 +225,7 @@ export function ImportReviewList({
                 {canConvertToRna && (
                   <button
                     type="button"
-                    className="ml-2 mt-2 rounded border border-border px-2 py-1 text-xs text-fg hover:bg-bg-muted disabled:opacity-40"
+                    className="ml-2 mt-2 rounded border border-border px-2 py-1 text-xs text-fg wp-interactive disabled:opacity-40"
                     disabled={confirmingDnaSources?.has(source)}
                     onClick={() => onConfirmDnaIdentity?.(item, 'rna')}
                   >

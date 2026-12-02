@@ -15,7 +15,13 @@ import { writeMolecularTrialSentPromptSnapshot } from '../molecular-prompt-trial
 import { reprojectInlineTextDocument } from '../references/inline/document';
 import { createInlineReferenceSession } from '../references/inline/session';
 import { blocksToMessages, createdAtAfter } from './chat-projections';
-import { setConversationState, type ChatStoreGet, type ChatStoreSet } from './chat-runtime';
+import { createIsolatedTurnEventQueue } from './turn-execution';
+import {
+  chatProviderPhase,
+  setConversationState,
+  type ChatStoreGet,
+  type ChatStoreSet,
+} from './chat-runtime';
 import { EMPTY_CONV_STATE } from './chat-store-types';
 import type { ChatMessage } from './chat-types';
 import { referenceCompletionFallback } from './reference-completion';
@@ -127,7 +133,8 @@ export async function executeHostedCodexTurn(
     permissions: options.permissions,
   };
 
-  setConversationState(set, conversationId, () => ({ isStreaming: true, streamingBlocks: [] }));
+  chatProviderPhase(set, conversationId, controller, 'streaming');
+  setConversationState(set, conversationId, () => ({ streamingBlocks: [] }));
   const inlineReferences = createInlineReferenceSession({
     roots: options.folders,
     workspaceScope: options.workspaceScope,
@@ -144,7 +151,9 @@ export async function executeHostedCodexTurn(
   let textBuffer = '';
   let completeText = '';
   let textBlockIndex = 0;
-  let eventChain = Promise.resolve();
+  const eventQueue = createIsolatedTurnEventQueue((error) => {
+    console.error('[HostedCodex] Failed to process turn event:', error);
+  });
 
   const updateText = (delta: string): void => {
     completeText += delta;
@@ -209,7 +218,7 @@ export async function executeHostedCodexTurn(
 
   const unsubscribe = bridge.onTurnEvent((event) => {
     if (!sameTurn(event, request)) return;
-    eventChain = eventChain.then(async () => {
+    eventQueue.enqueue(async () => {
       if (event.kind === 'text_delta') updateText(event.delta);
       else await appendTool(event);
     });
@@ -249,17 +258,17 @@ export async function executeHostedCodexTurn(
   const keepPartialMessages = async (): Promise<void> => {
     const messages = await finalizeMessages(true);
     if (messages.length === 0) return;
+    chatProviderPhase(set, conversationId, controller, 'settling');
     setConversationState(set, conversationId, (previous) => ({
       messages: [...previous.messages, ...messages],
       streamingBlocks: [],
-      isStreaming: false,
     }));
     messages.forEach((message) => queueTerminalMessage(message, message.referenceIds));
   };
 
   try {
     const result = await bridge.startTurn(request);
-    await eventChain;
+    await eventQueue.drain();
     if (!result.ok && !controller.signal.aborted) {
       await keepPartialMessages();
       throw new HostedCodexTurnExecutionError(result.code, result.message, result.userMessageKey);
@@ -316,10 +325,10 @@ export async function executeHostedCodexTurn(
         });
       }
     }
+    chatProviderPhase(set, conversationId, controller, 'settling');
     setConversationState(set, conversationId, (previous) => ({
       messages: [...previous.messages, ...messages],
       streamingBlocks: [],
-      isStreaming: false,
       error: null,
     }));
     messages.forEach((message) => queueTerminalMessage(message, message.referenceIds));

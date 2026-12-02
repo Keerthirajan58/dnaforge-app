@@ -1,5 +1,9 @@
+import { entityDiscoveryContract } from './entity-discovery.contract';
 import { notebookContract } from './notebook.contract';
 import { trackViewCommandsContract } from './track-view-commands.contract';
+import { sequenceDataLayersContract } from './sequence-data-layers.contract';
+import { contactSourcesContract } from './contact-sources.contract';
+import { comparisonSourcesContract } from './comparison-sources.contract';
 import { importReviewContract } from './import-review.contract';
 import { administrationContract } from './administration.contract';
 import { primerArtifactContract } from './primer-artifact.contract';
@@ -8,6 +12,7 @@ import { originalProjectContract } from './original-project.contract';
 import { organizationRegistryContract } from './organization-registry.contract';
 
 import { scientificRecoveryContract } from './scientific-recovery.contract';
+import { workTasksContract } from './work-tasks.contract';
 import { scientificObjectsContract } from './scientific-objects.contract';
 import type { AssertTrue, DisjointGroups } from './contract';
 import { analyticsContract } from './analytics.contract';
@@ -69,8 +74,21 @@ import { molecularDocumentsContract } from './molecular-documents.contract';
 import { internalFixturesContract } from './internal-fixtures.contract';
 import { workspaceNativeDocumentsContract } from './workspace-native-documents.contract';
 import { agentSdkMcpHttpListenerContract } from './agent-sdk-mcp-http-listener.contract';
+import { trackStoreContract } from './track-store.contract';
+import { trackViewsContract } from './track-views.contract';
+import { referenceAssetsContract } from './reference-assets.contract';
+import { hostedAiGatewayContract } from './hosted-ai-gateway.contract';
+import { fsPackagesContract } from './fs-packages.contract';
+import { convertFileSrcContract } from './convert-file-src.contract';
+import { runtimeProvenanceContract } from './runtime-provenance.contract';
+import { diagnosticsContract } from './diagnostics.contract';
+import { entityReconcileContract } from './entity-reconcile.contract';
 
 export const ipcContracts = [
+  comparisonSourcesContract,
+  contactSourcesContract,
+  sequenceDataLayersContract,
+  entityDiscoveryContract,
   trackViewCommandsContract,
   notebookContract,
   administrationContract,
@@ -86,6 +104,7 @@ export const ipcContracts = [
   looseSequenceFilesContract,
   agentFeedbackContract,
   analyticsContract,
+  workTasksContract,
   scientificObjectsContract,
   computeContract,
   feedbackContract,
@@ -141,8 +160,19 @@ export const ipcContracts = [
   runtimeMemoryPressureOverrideContract,
   pdfContract,
   appDirtyStateContract,
+  trackStoreContract,
+  trackViewsContract,
+  referenceAssetsContract,
+  hostedAiGatewayContract,
+  fsPackagesContract,
+  convertFileSrcContract,
+  runtimeProvenanceContract,
+  diagnosticsContract,
+  entityReconcileContract,
 ] as const;
 export {
+  comparisonSourcesContract,
+  contactSourcesContract,
   notebookContract,
   administrationContract,
   importReviewContract,
@@ -202,6 +232,15 @@ export {
   workspaceNativeDocumentsContract,
   agentSdkMcpHttpListenerContract,
   appDirtyStateContract,
+  trackStoreContract,
+  trackViewsContract,
+  referenceAssetsContract,
+  hostedAiGatewayContract,
+  fsPackagesContract,
+  convertFileSrcContract,
+  runtimeProvenanceContract,
+  diagnosticsContract,
+  entityReconcileContract,
 };
 export type IpcContracts = typeof ipcContracts;
 export type IpcContractsDeclareDisjointMethods = AssertTrue<DisjointGroups<IpcContracts>>;

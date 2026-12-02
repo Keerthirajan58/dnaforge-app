@@ -13,11 +13,18 @@ import {
 import { createPortal } from 'react-dom';
 
 import { stripDisplayExtension } from '../../utils/fileTypes';
+import {
+  entityTypeIconKind,
+  namedEntityTypePresentation,
+  resolveNamedEntityType,
+} from '@waypoint/scientific-artifacts/shared/entity-types';
 import { DEFAULT_TOOLTIP_DELAY_MS } from '../../shared/components/Tooltip';
 import { usePresentationEligibility } from '../../presentation/PresentationSurface';
-import { safeFocus } from '../../shared/utils/safeFocus';
-import { iconForEntityKind } from '../icons/entity-icon-registry';
-import { PortalMenu } from '../PortalMenu';
+import { iconForEntityKind, referenceIconPresentation } from '../icons/entity-icon-registry';
+import type { EntityColorContext } from '../../shared/entity-color-family';
+import { ActionMenu } from '../ActionMenu';
+import { useReferenceEntityType, type ReferenceTypeLookup } from './useReferenceEntityType';
+import { ReferenceChipSurface } from '../ui/controls';
 
 function pointerIsOnChipRemove(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest('.entity-reference-chip__remove'));
@@ -28,12 +35,16 @@ export type EntityReferenceAction = 'open' | 'reveal';
 export interface EntityReferenceChipProps {
   entityType: string;
   kindLabel?: string;
+  typeLookup?: ReferenceTypeLookup;
+  iconKind?: string;
   iconOverride?: ReactNode;
+  iconContext?: EntityColorContext;
   showKindLabel?: boolean;
   label: string;
   preserveExtension?: boolean;
   detail?: unknown;
   primaryAction?: EntityReferenceAction;
+  isolateActivation?: boolean;
   busy?: boolean;
   onOpen?: () => void | Promise<void>;
   onReveal?: () => void | Promise<void>;
@@ -42,7 +53,6 @@ export interface EntityReferenceChipProps {
   testId?: string;
   labelTestId?: string;
   detailTestId?: string;
-  iconPlacement?: 'start' | 'end';
   endSlot?: ReactNode;
   attachmentPhase?: 'draft' | 'sent';
 }
@@ -53,42 +63,18 @@ interface MenuAction {
   run: () => void | Promise<void>;
 }
 
-const ENTITY_DETAIL_LABELS: Readonly<Record<string, string>> = {
-  alignment: 'Alignment',
-  annotation: 'Annotation',
-  assembly: 'Assembly',
-  directory: 'Folder',
-  file: 'File',
-  folder: 'Folder',
-  notebook: 'Notebook',
-  oligo: 'Primer',
-  page: 'Notebook',
-  'page-link': 'Notebook',
-  primer: 'Primer',
-  protein: 'Protein',
-  sequence: 'Sequence',
-  sequence_region: 'Sequence region',
-  structure: 'Structure',
-  text: 'File',
-};
-
-function entityDetailLabel(entityType: string): string {
-  return (
-    ENTITY_DETAIL_LABELS[entityType] ??
-    entityType
-      .replace(/[-_]+/g, ' ')
-      .replace(/^./, (firstCharacter) => firstCharacter.toUpperCase())
-  );
-}
-
 function EntityReferenceChipInner({
   entityType,
+  typeLookup,
   kindLabel: kindLabelOverride,
+  iconKind: iconKindOverride,
   iconOverride,
+  iconContext,
   showKindLabel = false,
   label,
   preserveExtension = false,
   primaryAction,
+  isolateActivation = false,
   busy = false,
   onOpen,
   onReveal,
@@ -97,12 +83,17 @@ function EntityReferenceChipInner({
   testId = 'entity-reference-chip',
   labelTestId = 'entity-reference-chip-label',
   detailTestId = 'entity-reference-chip-detail',
-  iconPlacement = 'end',
   endSlot,
   attachmentPhase,
 }: EntityReferenceChipProps) {
   const displayLabel = preserveExtension ? label : stripDisplayExtension(label);
-  const kindLabel = kindLabelOverride ?? entityDetailLabel(entityType);
+  const resolvedType = useReferenceEntityType(typeLookup);
+  const fallback = namedEntityTypePresentation(resolveNamedEntityType({ type: entityType }));
+  const kindLabel = resolvedType?.kindLabel ?? kindLabelOverride ?? fallback.kindLabel;
+  const iconKind =
+    resolvedType?.iconKind ??
+    iconKindOverride ??
+    (entityTypeIconKind(entityType) ? fallback.iconKind : entityType);
   const displayDetail = `${displayLabel} · ${kindLabel}${unavailable ? ' · Unavailable' : ''}`;
   const resolvedPrimaryAction =
     primaryAction ?? (onOpen ? 'open' : onReveal ? 'reveal' : undefined);
@@ -118,8 +109,6 @@ function EntityReferenceChipInner({
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const chipRef = useRef<HTMLSpanElement>(null);
-  const initialFocusRef = useRef<HTMLButtonElement | null>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const generatedId = useId().replace(/:/g, '');
   const detailId = `entity-reference-detail-${generatedId}`;
   const canPresent = usePresentationEligibility('presentation');
@@ -130,7 +119,21 @@ function EntityReferenceChipInner({
     edge: 'top' | 'bottom';
     offset: number;
   } | null>(null);
-  const defaultIcon = useMemo(() => iconForEntityKind(entityType, 'h-3.5 w-3.5'), [entityType]);
+  const defaultIcon = useMemo(() => {
+    const { kind, context } = referenceIconPresentation({
+      type: entityType,
+      iconKind,
+      namedTypeKey: resolvedType?.namedTypeKey,
+      path: resolvedType?.path,
+      registryKind: resolvedType?.registryKind,
+      iconContext: {
+        ...iconContext,
+        ...(resolvedType?.registryKind ? { kind: resolvedType.registryKind } : {}),
+        ...resolvedType?.iconContext,
+      },
+    });
+    return iconForEntityKind(kind, 'h-3.5 w-3.5', context);
+  }, [entityType, iconKind, iconContext, resolvedType]);
   const icon = iconOverride ?? defaultIcon;
   const actions = useMemo<MenuAction[]>(() => {
     if (unavailable || busy) return [];
@@ -217,11 +220,6 @@ function EntityReferenceChipInner({
     void primaryActionHandler();
   }, [busy, primaryActionHandler, unavailable]);
 
-  const runMenuAction = useCallback((action: MenuAction) => {
-    setMenuOpen(false);
-    void action.run();
-  }, []);
-
   const onChipKeyDown = useCallback(
     (event: KeyboardEvent<HTMLSpanElement>) => {
       if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
@@ -237,35 +235,16 @@ function EntityReferenceChipInner({
     [openMenu, runPrimaryAction]
   );
 
-  const onMenuKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLDivElement>) => {
-      if (actions.length === 0) return;
-      const currentIndex = itemRefs.current.findIndex((item) => item === document.activeElement);
-      let nextIndex: number | null = null;
-      if (event.key === 'ArrowDown') nextIndex = (Math.max(currentIndex, -1) + 1) % actions.length;
-      if (event.key === 'ArrowUp')
-        nextIndex = (currentIndex <= 0 ? actions.length : currentIndex) - 1;
-      if (event.key === 'Home') nextIndex = 0;
-      if (event.key === 'End') nextIndex = actions.length - 1;
-      if (nextIndex !== null) {
-        event.preventDefault();
-        safeFocus(itemRefs.current[nextIndex]);
-      }
-    },
-    [actions.length]
-  );
-
   return (
     <>
-      <span
+      <ReferenceChipSurface
         ref={chipRef}
         data-testid={testId}
         data-entity-reference-chip="true"
         data-entity-type={entityType}
         data-local-only={localOnly ? 'true' : undefined}
-        className={`entity-reference-chip${unavailable ? ' entity-reference-chip--unavailable' : ''}${
-          attachmentPhase ? ` entity-reference-chip--${attachmentPhase}` : ''
-        }`}
+        unavailable={unavailable}
+        attachmentPhase={attachmentPhase}
         role={hasPrimaryAction || unavailable ? 'link' : undefined}
         tabIndex={hasPrimaryAction || unavailable ? 0 : -1}
         aria-label={displayLabel ? `${displayLabel}, ${kindLabel}` : kindLabel}
@@ -288,7 +267,19 @@ function EntityReferenceChipInner({
           setHovered(true);
         }}
         onMouseLeave={() => setHovered(false)}
-        onClick={runPrimaryAction}
+        onMouseDown={
+          isolateActivation
+            ? (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            : undefined
+        }
+        onDoubleClick={isolateActivation ? (event) => event.stopPropagation() : undefined}
+        onClick={(event) => {
+          if (isolateActivation) event.stopPropagation();
+          runPrimaryAction();
+        }}
         onContextMenu={(event) => {
           if (actions.length === 0) return;
           event.preventDefault();
@@ -296,27 +287,16 @@ function EntityReferenceChipInner({
         }}
         onKeyDown={onChipKeyDown}
       >
-        {iconPlacement === 'start' && icon ? (
+        {icon ? (
           <span aria-hidden="true" className="entity-reference-chip__icon">
             {icon}
           </span>
         ) : null}
-        {showKindLabel && (
-          <span className="shrink-0 text-[10px] font-medium text-fg-muted">
-            {kindLabel}
-            <span aria-hidden="true"> · </span>
-          </span>
-        )}
         <span className="entity-reference-chip__label" data-testid={labelTestId}>
           {displayLabel}
         </span>
-        {iconPlacement === 'end' && icon ? (
-          <span aria-hidden="true" className="entity-reference-chip__icon">
-            {icon}
-          </span>
-        ) : null}
         {endSlot}
-      </span>
+      </ReferenceChipSurface>
       {showDetail && detailPosition
         ? createPortal(
             <span
@@ -339,35 +319,21 @@ function EntityReferenceChipInner({
             document.body
           )
         : null}
-      <PortalMenu
+      <ActionMenu
         open={menuOpen}
         anchorRef={chipRef}
-        initialFocusRef={initialFocusRef}
-        onRequestClose={() => closeMenu()}
-        role="menu"
-        data-testid={`${testId}-menu`}
-        className="entity-reference-chip__menu py-1"
-      >
-        <div onKeyDown={onMenuKeyDown}>
-          {actions.map((action, index) => (
-            <button
-              key={action.id}
-              ref={(element) => {
-                itemRefs.current[index] = element;
-                if (index === 0) initialFocusRef.current = element;
-              }}
-              type="button"
-              role="menuitem"
-              tabIndex={-1}
-              data-testid={`${testId}-menu-${action.id}`}
-              className="entity-reference-chip__menu-item"
-              onClick={() => runMenuAction(action)}
-            >
-              {action.label}
-            </button>
-          ))}
-        </div>
-      </PortalMenu>
+        onClose={closeMenu}
+        label={`Actions for ${displayLabel}`}
+        testId={`${testId}-menu`}
+        entries={actions.map((action) => ({
+          id: action.id,
+          label: action.label,
+          testId: `${testId}-menu-${action.id}`,
+          onSelect: () => {
+            void action.run();
+          },
+        }))}
+      />
     </>
   );
 }

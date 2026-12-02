@@ -1,3 +1,9 @@
+import { useIndexedSequenceDataLayers } from '../data-layers/useIndexedSequenceDataLayers';
+import { useComparisonProjectionSource } from './useComparisonProjectionSource';
+import type { ComparisonCamera } from '@waypoint/genome-renderer';
+import { useContactProjectionSource } from './useContactProjectionSource';
+import type { ContactCamera } from '@waypoint/genome-renderer';
+import { useTrackViewSessionSource } from './useTrackViewSessionSource';
 import {
   usePresentationListener,
   usePresentationScope,
@@ -13,9 +19,17 @@ import {
 
 import { TrackViewActions } from './TrackViewActions';
 import { assertTrackViewReference, trackViewReference } from '../open-track-view';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Tab } from '../../canvas/public/types';
-import { useCanvasStore } from '../../canvas/public/store';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import type { Tab } from '../../canvas/types';
+import { useCanvasStore } from '../../canvas/store';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
 import { useToastStore } from '../../../stores/toast-store';
 import { useWorkspace } from '../../../hooks/useWorkspace';
@@ -25,8 +39,6 @@ import type {
   AssemblyAnnotationSceneSourceRequest,
   AssemblySequenceSearchSourceV1,
   GenomeOpenSource,
-  GenomeSessionShell,
-  GenomeSessionUpdate,
   GenomeTrackDescriptor,
   IndexedGenomeManifest,
   IndexedGenomePrimerBinding,
@@ -40,11 +52,7 @@ import {
   assemblyReferenceAssetGenerationForThemeV1,
 } from '../../../shared/indexed-genome';
 import { extensionForPath } from '../indexed-genome-paths';
-import {
-  beginIndexedGenomeOpen,
-  claimIndexedGenomeOpen,
-  type IndexedGenomeOpenTelemetry,
-} from '../indexed-genome-lifecycle-telemetry';
+import { GenomeLiveSession, genomeLiveSessionView } from '../genome-live-session';
 import { completeManifestFromIndexedGff3Source } from '../assembly-indexed-manifest';
 import {
   REFERENCE_INTERVAL_MAX_FEATURE_WINDOW_BP,
@@ -55,12 +63,7 @@ import { SequenceContextMenu } from '@waypoint/ui-components';
 import { matchesShortcut } from '@waypoint/ui-components/keyboard';
 import type { IndexedGenomeAnnotationMapperPolicy } from './IndexedGenomeViewer';
 import { buildIndexedGenomeScene, type IndexedGenomeSceneViewport } from './indexed-genome-scene';
-import {
-  computeLoadPhase,
-  type IndexedGenomePrepareLoadPhase,
-  type IndexedGenomePrepareStatus,
-  type IndexedGenomeViewerLoadPhase,
-} from './indexed-genome-load-phase';
+import { computeLoadPhase } from './indexed-genome-load-phase';
 import { useAssemblyAnnotationFeatures } from './useAssemblyAnnotationFeatures';
 import { assemblyOverviewTextureReadRequestForAssembly } from './useAssemblyOverviewTexture';
 import { useAssemblyPrepackedAnnotationSceneCache } from './useAssemblyPrepackedAnnotationSceneCache';
@@ -77,33 +80,11 @@ import {
   type IndexedGenomeAnnotationDialogState,
 } from './IndexedGenomeAnnotationDialog';
 import { useIndexedGenomeTools } from './IndexedGenomeTools';
-import { buildStructureDrawerRequestFromIndexedCds } from '../../structure-drawer/public/api/build-structure-request';
+import { buildStructureDrawerRequestFromIndexedCds } from '../../structure-drawer/api/build-structure-request';
 import {
   indexedAnnotationBadgeType,
   type HostedBackgroundPreparationState,
 } from './indexed-genome-tab-status';
-import {
-  firstPresent,
-  indexedGenomeAssemblyAdmissionReady,
-  indexedGenomeAssemblyAnnotationProductsReady,
-  indexedGenomeAssemblyAnnotationsNotApplicable,
-  indexedGenomeAssemblyIdeogramOnly,
-  indexedGenomeAssemblySourceReady,
-  indexedGenomeAxisLength,
-  indexedGenomeDisplayedViewportRange,
-  indexedGenomeFullAssemblyReadinessRequired,
-  indexedGenomeLaneAssemblyId,
-  indexedGenomeOpenSourceSizeBytes,
-  indexedGenomePrepareLoadPhase,
-  indexedGenomeRangeEnd,
-  indexedGenomeAdmittedAnnotationSceneRequest,
-  indexedGenomeSearchSources,
-  indexedGenomeTabViewerGate,
-  indexedGenomeViewerAnnotationSceneRequest,
-  indexedGenomeThemeMode,
-  indexedGenomeViewerPresentationOwnerKey,
-  indexedGenomeVisibleHostedBackgroundPreparation,
-} from './indexed-genome-tab-readiness';
 import { useGenomeSearch, type IndexedGenomeSearchMatch } from '../hooks/useGenomeSearch';
 import { autoZoomToFeature } from '../auto-zoom-to-feature';
 import { pickIndexedGenomeWorkspaceRoot } from '../indexed-genome-workspace-root';
@@ -114,7 +95,7 @@ import {
 } from '../prepareAssemblyAnnotationProductSet';
 import type { AnnotationIndex } from '../genome-annotation-index';
 import { useCommandHandler, useCommandScope, COMMAND_IDS, COMMAND_SCOPES } from '../../../commands';
-import { useDarkMode } from '../../../shared/context/DarkModeContext';
+import { useDarkMode } from '../../../context/DarkModeContext';
 import { usePersistedBamTracks } from './usePersistedBamTracks';
 import { openAssembly } from '../openAssembly';
 import { savePortableGenomeViewDocument } from '../portable-genome-view-file';
@@ -171,17 +152,13 @@ import {
 } from '../indexed-user-annotations';
 import { showCopiedSequenceToast } from './useSequenceClipboardActions';
 import { useTranslationDialogStore } from '../translation-dialog-store';
-import { recordProtein } from '../../proteins/public/record-proteins';
+import { recordProtein } from '../../proteins/record-proteins';
 import {
   CreateAminoAcidSequenceDialog,
   type PendingAminoAcidCreation,
-} from '../../proteins/public/components/CreateAminoAcidSequenceDialog';
-import { openLimsEntity } from '../../lims/public/open-entity';
-import {
-  createPlatformIndexedGenomeDataSource,
-  isIndexedSourceUnavailable,
-} from '../../../shared/platform-indexed-genome-data-source';
-import { withoutSessionReadinessDemotion } from '../../../shared/genome-session-readiness';
+} from '../../proteins/components/CreateAminoAcidSequenceDialog';
+import { openLimsEntity } from '../../lims/open-entity';
+import { createPlatformIndexedGenomeDataSource } from '../../../lib/platform-indexed-genome-data-source';
 import {
   IndexedGenomeIsoformDialog,
   type IndexedGenomeIsoformDialogState,
@@ -200,9 +177,6 @@ interface IndexedGenomeTabProps {
   isActive?: boolean;
 }
 
-type PrepareStatus = IndexedGenomePrepareStatus;
-type PrepareLoadPhase = IndexedGenomePrepareLoadPhase;
-type ViewerLoadPhase = IndexedGenomeViewerLoadPhase;
 type RangeStatus = 'idle' | 'loading' | 'error';
 
 type IndexedCdsActionTarget = {
@@ -392,7 +366,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   }, []);
   const workspace = useWorkspace();
   const { darkMode } = useDarkMode();
-  const viewerThemeMode = indexedGenomeThemeMode(darkMode);
+  const viewerThemeMode = darkMode ? 'dark' : 'light';
   const annotationProductThemeMode = INDEXED_ANNOTATION_COLOR_BASIS_THEME;
   const workspaceFolders = useWorkspaceStore((s) => s.folders);
 
@@ -409,24 +383,16 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   const indexedState = storedIndexedState ?? localIndexedState;
   const assembly = indexedState?.assembly;
   const scope = indexedState?.scope;
-  const assemblySourceReady = indexedGenomeAssemblySourceReady(
-    Boolean(assembly),
-    indexedState?.assemblySourceReadiness
-  );
-  const assemblyAnnotationsNotApplicable = indexedGenomeAssemblyAnnotationsNotApplicable(
-    Boolean(assembly),
-    indexedState?.assemblyAnnotationProductsReadiness
-  );
-  const assemblyAnnotationProductsReady = indexedGenomeAssemblyAnnotationProductsReady(
-    Boolean(assembly),
-    indexedState?.assemblyAnnotationProductsReadiness
-  );
+  const assemblySourceReady = !assembly || indexedState?.assemblySourceReadiness !== 'pending';
+  const assemblyAnnotationsNotApplicable =
+    Boolean(assembly) && indexedState?.assemblyAnnotationProductsReadiness === 'not-applicable';
+  const assemblyAnnotationProductsReady =
+    !assembly ||
+    indexedState?.assemblyAnnotationProductsReadiness === undefined ||
+    indexedState.assemblyAnnotationProductsReadiness === 'ready' ||
+    indexedState.assemblyAnnotationProductsReadiness === 'not-applicable';
   const [hostedBackgroundPreparation, setHostedBackgroundPreparation] =
     useState<HostedBackgroundPreparationState>({ status: 'idle' });
-  const visibleHostedBackgroundPreparation = indexedGenomeVisibleHostedBackgroundPreparation(
-    hostedBackgroundPreparation,
-    deriveHostedBackgroundPreparation(indexedState)
-  );
   const [annotationProductAdmissionGeneration, setAnnotationProductAdmissionGeneration] =
     useState(0);
   const assemblyReferenceKindRef = useRef<'hosted' | 'local' | null>(null);
@@ -437,16 +403,11 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     assemblyId: assembly?.assemblyId ?? null,
     status: assembly ? 'checking' : 'ready',
   }));
-  const assemblyAdmissionReady = indexedGenomeAssemblyAdmissionReady({
-    hasAssembly: Boolean(assembly),
-    assemblyId: assembly?.assemblyId,
-    admissionAssemblyId: assemblyAdmission.assemblyId,
-    admissionStatus: assemblyAdmission.status,
-  });
-  const assemblyIdeogramOnly = indexedGenomeAssemblyIdeogramOnly(
-    Boolean(assembly),
-    assemblySourceReady
-  );
+  const assemblyAdmissionReady =
+    !assembly ||
+    (assemblyAdmission.assemblyId === assembly.assemblyId &&
+      assemblyAdmission.status === 'ready');
+  const assemblyIdeogramOnly = Boolean(assembly) && !assemblySourceReady;
   const allowTrackOnlyInteraction = assemblyIdeogramOnly;
   const assemblyChromIds = useMemo(() => assembly?.chromosomes.map((c) => c.chrom), [assembly]);
   const chromGffPaths = useMemo<ReadonlyMap<string, string> | undefined>(() => {
@@ -464,9 +425,6 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   const latestAdmittedAssemblyProductRef = useRef<PreparedAssemblyAnnotationProductSet | null>(
     null
   );
-  const lastAppliedSessionUpdateFingerprintRef = useRef<string | null>(null);
-  const capabilityUpgradeTailRef = useRef<Promise<void>>(Promise.resolve());
-  const requestedCapabilityUpgradeKeyRef = useRef<string | null>(null);
   indexedStateRef.current = indexedState;
   useEffect(() => {
     const next = tab.indexedGenome ?? null;
@@ -499,6 +457,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     let unsubscribeLocal = (): void => undefined;
     let localStatusReconciliationTimer: ReturnType<typeof setTimeout> | null = null;
     let localReadyAdmissionAttempts = 0;
+    let localProductRepairState: 'idle' | 'preparing' | 'ready' | 'failed' = 'idle';
     let reconcileDurableLocalPreparation: (() => Promise<void>) | null = null;
     const localCapabilitiesPending = (): boolean => {
       const current = indexedStateRef.current;
@@ -512,6 +471,8 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         cancelled ||
         assemblyReferenceKindRef.current !== 'local' ||
         !localCapabilitiesPending() ||
+        localProductRepairState === 'preparing' ||
+        localProductRepairState === 'failed' ||
         localStatusReconciliationTimer !== null ||
         !reconcileDurableLocalPreparation
       ) {
@@ -610,6 +571,56 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         });
     };
 
+    const repairLocalProducts = async (): Promise<void> => {
+      if (cancelled || localProductRepairState === 'preparing') return;
+      if (localProductRepairState !== 'idle') {
+        localProductRepairState = 'failed';
+        setHostedBackgroundPreparation({
+          status: 'failed',
+          message:
+            'Reference preparation finished, but the published annotation and search generation could not be admitted.',
+        });
+        return;
+      }
+      const current = indexedStateRef.current;
+      if (
+        current?.assemblySourceReadiness !== 'ready' ||
+        typeof referenceAssets.retryLocal !== 'function'
+      ) {
+        localProductRepairState = 'failed';
+        setHostedBackgroundPreparation({
+          status: 'failed',
+          message:
+            'Reference preparation status is unavailable. Retry to finish annotations and search.',
+        });
+        return;
+      }
+      localProductRepairState = 'preparing';
+      setHostedBackgroundPreparation({
+        status: 'preparing',
+        label: `Preparing ${current.assembly?.displayName ?? tab.label} annotations and search`,
+      });
+      try {
+        await referenceAssets.retryLocal({
+          operationId: `reference-products-${crypto.randomUUID()}`,
+          assemblyId,
+          themeMode: annotationProductThemeMode,
+        });
+        if (cancelled) return;
+        localProductRepairState = 'ready';
+        setAnnotationProductAdmissionGeneration((generation) => generation + 1);
+        requestRefresh({ kind: 'local' });
+      } catch (error) {
+        localProductRepairState = 'failed';
+        if (!cancelled) {
+          setHostedBackgroundPreparation({
+            status: 'failed',
+            message: toUserMessage(error, 'failure.the-prepared-reference-could-not-be-admitted'),
+          });
+        }
+      }
+    };
+
     reconcileDurableLocalPreparation = async (): Promise<void> => {
       if (
         cancelled ||
@@ -635,11 +646,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         return;
       }
       if (localReadyAdmissionAttempts >= 3) {
-        setHostedBackgroundPreparation({
-          status: 'failed',
-          message:
-            'Reference preparation finished, but the published annotation and search generation could not be admitted.',
-        });
+        await repairLocalProducts();
         return;
       }
       localReadyAdmissionAttempts += 1;
@@ -695,13 +702,13 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
               );
             }
           });
-          const current = indexedStateRef.current;
           const canReconcileDurableStatus =
             typeof referenceAssets.getLocalPreparationStatus === 'function';
           const durableStatus = canReconcileDurableStatus
             ? await referenceAssets.getLocalPreparationStatus({ assemblyId }).catch(() => null)
             : null;
           if (cancelled) return;
+          const current = indexedStateRef.current;
           if (durableStatus?.status === 'failed') {
             setHostedBackgroundPreparation({
               status: 'failed',
@@ -713,11 +720,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
             (current?.assemblyAnnotationProductsReadiness === 'pending' ||
               current?.assemblySearchReadiness === 'pending')
           ) {
-            setHostedBackgroundPreparation({
-              status: 'failed',
-              message:
-                'Reference preparation was interrupted before its status was saved. Retry to finish annotations and search.',
-            });
+            await repairLocalProducts();
           } else if (
             current?.assemblyAnnotationProductsReadiness === 'pending' ||
             current?.assemblySearchReadiness === 'pending'
@@ -809,34 +812,32 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     setIndexedState(next);
   }, [externallyAttachedVariantSource]);
   const genomeOpenSourcePath = indexedState?.sourcePath ?? tab.entityId;
-  const viewerPresentationOwnerKey = indexedGenomeViewerPresentationOwnerKey(
-    assembly?.assemblyId,
-    genomeOpenSourcePath
+  const viewerPresentationOwnerKey = assembly?.assemblyId
+    ? `assembly:${assembly.assemblyId}`
+    : genomeOpenSourcePath;
+  const [liveSession] = useState(
+    () => new GenomeLiveSession(Boolean(initialIndexedState?.manifest))
   );
-  const [prepareStatus, setPrepareStatus] = useState<PrepareStatus>('preparing');
-  const viewerPresentationRef = useRef<string | null>(null);
-  const [prepareLoadPhase, setPrepareLoadPhase] = useState<PrepareLoadPhase>(
-    indexedGenomePrepareLoadPhase(Boolean(initialIndexedState?.manifest))
+  const liveSnapshot = useSyncExternalStore(liveSession.subscribe, liveSession.getSnapshot);
+  const {
+    prepareStatus,
+    prepareLoadPhase,
+    prepareError,
+    viewerLoadPhase,
+    viewerLoadError,
+    sessionShell,
+  } = genomeLiveSessionView(liveSnapshot);
+  const visibleHostedBackgroundPreparation = liveSnapshot.capabilityError
+    ? { status: 'failed' as const, message: liveSnapshot.capabilityError }
+    : hostedBackgroundPreparation.status === 'idle'
+      ? deriveHostedBackgroundPreparation(indexedState)
+      : hostedBackgroundPreparation;
+  const handleViewportPresented = useCallback(
+    (sessionId: string, commandId: number | null) => {
+      liveSession.viewportPresented(sessionId, commandId);
+    },
+    [liveSession]
   );
-  const [prepareError, setPrepareError] = useState<UserMessage | null>(
-    toOptionalUserMessage(initialIndexedState?.error, 'tracks.loadFailed') ?? null
-  );
-  const [viewerLoadPhase, setViewerLoadPhase] = useState<ViewerLoadPhase>('loading');
-  const [viewerLoadError, setViewerLoadError] = useState<UserMessage | null>(null);
-  const [sessionShell, setSessionShell] = useState<GenomeSessionShell | null>(null);
-  const currentSessionIdRef = useRef<string | null>(null);
-  currentSessionIdRef.current = sessionShell?.sessionId ?? null;
-  const lifecycleOwnerRef = useRef<{
-    source: string;
-    sessionId: string | null;
-    operation: IndexedGenomeOpenTelemetry;
-  } | null>(null);
-  const handleViewportPresented = useCallback((sessionId: string, commandId: number | null) => {
-    const owner = lifecycleOwnerRef.current;
-    if (owner?.sessionId !== sessionId || currentSessionIdRef.current !== sessionId) return;
-    if (commandId === null) owner.operation.firstViewportPresented();
-    else owner.operation.viewportPresented(commandId);
-  }, []);
   const [rangeStatus, setRangeStatus] = useState<RangeStatus>('idle');
   const [rangeError, setRangeError] = useState<UserMessage | null>(null);
   const [rangeStart, setRangeStart] = useState(0);
@@ -889,20 +890,26 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   const initialIndexedViewportRef = useRef<{
     tabId: string;
     range: { start0: number; end0: number } | null;
+    restoreId?: string;
+    annotation?: NonNullable<Tab['viewState']>['indexedAnnotationDraft'];
   }>({
     tabId: tab.id,
     range: tab.viewState?.indexedViewport ?? null,
+    restoreId: tab.viewState?.indexedGenomeViewRestoreCommand?.id,
+    annotation: tab.viewState?.indexedAnnotationDraft,
   });
   if (initialIndexedViewportRef.current.tabId !== tab.id) {
     initialIndexedViewportRef.current = {
       tabId: tab.id,
       range: tab.viewState?.indexedViewport ?? null,
+      restoreId: tab.viewState?.indexedGenomeViewRestoreCommand?.id,
+      annotation: tab.viewState?.indexedAnnotationDraft,
     };
   }
   const appliedInitialIndexedViewportRef = useRef<string | null>(null);
   const pendingIndexedViewportCommitRef = useRef<number | null>(null);
   const pendingIndexedViewportPersistRef = useRef<IndexedViewportRange | null>(null);
-  const indexedViewportPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelPendingViewportSave = useRef<(() => void) | null>(null);
   const indexedViewportLengthRef = useRef(0);
   const pendingIndexedViewportCommandRef = useRef<{
     viewerCommandId: number;
@@ -911,10 +918,8 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   } | null>(null);
 
   const flushIndexedViewportPersist = useCallback(() => {
-    if (indexedViewportPersistTimerRef.current !== null) {
-      clearTimeout(indexedViewportPersistTimerRef.current);
-      indexedViewportPersistTimerRef.current = null;
-    }
+    cancelPendingViewportSave.current?.();
+    cancelPendingViewportSave.current = null;
     const pending = pendingIndexedViewportPersistRef.current;
     pendingIndexedViewportPersistRef.current = null;
     if (!pending) return;
@@ -950,13 +955,18 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         start: normalized.start0,
         end: normalized.end0,
       };
-      if (indexedViewportPersistTimerRef.current !== null) {
-        clearTimeout(indexedViewportPersistTimerRef.current);
-      }
-      indexedViewportPersistTimerRef.current = setTimeout(
-        flushIndexedViewportPersist,
-        INDEXED_VIEWPORT_PERSIST_DEBOUNCE_MS
-      );
+      cancelPendingViewportSave.current?.();
+      const timer = setTimeout(() => {
+        if (typeof window.requestIdleCallback !== 'function') {
+          flushIndexedViewportPersist();
+          return;
+        }
+        const idle = window.requestIdleCallback(flushIndexedViewportPersist, {
+          timeout: INDEXED_VIEWPORT_PERSIST_DEBOUNCE_MS,
+        });
+        cancelPendingViewportSave.current = () => window.cancelIdleCallback(idle);
+      }, INDEXED_VIEWPORT_PERSIST_DEBOUNCE_MS);
+      cancelPendingViewportSave.current = () => clearTimeout(timer);
     },
     [flushIndexedViewportPersist]
   );
@@ -977,7 +987,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     const next = projectIndexedViewportCommand(local, assembly);
     if (!next) return;
     const viewerCommandId = ++viewportCommandIdRef.current;
-    lifecycleOwnerRef.current?.operation.acceptViewport(viewerCommandId);
+    liveSession.acceptViewport(viewerCommandId);
     pendingIndexedViewportCommandRef.current = {
       viewerCommandId,
       toolCommandId: command.id,
@@ -991,7 +1001,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     });
     setRangeStart(local.start0);
     setPositionInput(formatIndexedCoordinateInput(String(local.start0 + 1)));
-  }, [assembly, tab.viewState?.indexedViewportCommand]);
+  }, [assembly, liveSession, tab.viewState?.indexedViewportCommand]);
 
   const pendingPortableViewportRef = useRef<{ viewerCommandId: number; restoreId: string } | null>(
     null
@@ -1032,12 +1042,9 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
 
   const manifest = indexedState?.manifest ?? null;
   const sourceExtForValidation = indexedState?.sourceExt ?? extensionForPath(genomeOpenSourcePath);
-  const length = indexedGenomeAxisLength(
-    assembly,
-    assemblyTotalLengthBp,
-    indexedState?.metadata?.length,
-    manifest?.length
-  );
+  const length = assembly
+    ? assemblyTotalLengthBp(assembly)
+    : (indexedState?.metadata?.length ?? manifest?.length ?? 0);
   indexedViewportLengthRef.current = length;
   useEffect(() => {
     const saved = initialIndexedViewportRef.current.range;
@@ -1091,10 +1098,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       ),
     [assembly, manifest]
   );
-  const genomeOpenSourceSizeBytes = indexedGenomeOpenSourceSizeBytes(
-    Boolean(assembly),
-    tab.fileSizeBytes
-  );
+  const genomeOpenSourceSizeBytes = assembly ? undefined : tab.fileSizeBytes;
   const sourceMtimeMs = indexedState?.sourceMtimeMs;
   const sourceCtimeMs = indexedState?.sourceCtimeMs;
   const sourceTimestamps = useMemo(
@@ -1118,11 +1122,8 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     () => genomeOpenSourcePath.replace(/\\/g, '/').split('/').pop() || tab.label,
     [genomeOpenSourcePath, tab.label]
   );
-  const sourceChrom = firstPresent(
-    indexedState?.chrom,
-    initialIndexedState?.chrom,
-    fileName.replace(/\.[^.]+$/, '')
-  );
+  const sourceChrom =
+    indexedState?.chrom ?? initialIndexedState?.chrom ?? fileName.replace(/\.[^.]+$/, '');
   useEffect(
     () =>
       registerIndexedLiveViewportReader(tab.id, () => {
@@ -1145,12 +1146,9 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       }),
     [assembly, indexedState?.chrom, manifest?.chrom, sourceChrom, tab.id]
   );
-  const rangeEnd = indexedGenomeRangeEnd(length, rangeStart, windowSize);
-  const displayedViewportRange = indexedGenomeDisplayedViewportRange(
-    liveViewportRange,
-    rangeStart,
-    rangeEnd
-  );
+  const rangeEnd =
+    length > 0 ? Math.min(length, rangeStart + windowSize) : rangeStart + windowSize;
+  const displayedViewportRange = liveViewportRange ?? { start: rangeStart, end: rangeEnd };
   const [annotationMapperPolicy, setAnnotationMapperPolicy] =
     useState<IndexedGenomeAnnotationMapperPolicy>(() => {
       const requested = tab.initialAnnotationMapperPolicy;
@@ -1163,7 +1161,19 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         ? { isoformMode: requested.isoformMode, laneLimit: requested.laneLimit }
         : { ...DEFAULT_INDEXED_ANNOTATION_MAPPER_POLICY };
     });
-  const portableViewRestoreCommand = tab.viewState?.indexedGenomeViewRestoreCommand;
+  const issuedRestoreCommand = tab.viewState?.indexedGenomeViewRestoreCommand;
+  const initialDraft = initialIndexedViewportRef.current;
+  const portableViewRestoreCommand = useMemo(() => {
+    if (!issuedRestoreCommand || issuedRestoreCommand.id !== initialDraft.restoreId)
+      return issuedRestoreCommand;
+    return {
+      ...issuedRestoreCommand,
+      ...(initialDraft.annotation?.id === issuedRestoreCommand.id ? initialDraft.annotation : {}),
+      ...(initialDraft.range
+        ? { viewport: { kind: 'assembly-range' as const, ...initialDraft.range } }
+        : {}),
+    };
+  }, [issuedRestoreCommand, initialDraft]);
   const appliedPortableViewRestoreCommandRef = useRef<string | null>(null);
   useEffect(() => {
     if (
@@ -1202,6 +1212,54 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   const commitAnnotationMapperPolicy = useCallback((next: IndexedGenomeAnnotationMapperPolicy) => {
     setAnnotationMapperPolicy(next);
   }, []);
+  useEffect(() => {
+    if (
+      !issuedRestoreCommand ||
+      committedViewRestoreId !== issuedRestoreCommand.id ||
+      !orderedAnnotationTrackIds ||
+      !visibleAnnotationTrackIds
+    )
+      return;
+    const canvas = useCanvasStore.getState();
+    const panel = Object.values(canvas.panels).find((panel) =>
+      panel.tabs.some((t) => t.id === tab.id)
+    );
+    const current = panel?.tabs.find((t) => t.id === tab.id);
+    if (
+      !panel ||
+      current?.viewState?.indexedGenomeViewRestoreCommand?.id !== issuedRestoreCommand.id
+    )
+      return;
+    const previous =
+      current.viewState.indexedAnnotationDraft?.id === issuedRestoreCommand.id
+        ? current.viewState.indexedAnnotationDraft
+        : issuedRestoreCommand;
+    const visible = [...visibleAnnotationTrackIds];
+    if (
+      previous.annotationPolicy.isoformMode === annotationMapperPolicy.isoformMode &&
+      previous.annotationPolicy.laneLimit === annotationMapperPolicy.laneLimit &&
+      previous.visibleAnnotationTrackIds.length === visible.length &&
+      previous.visibleAnnotationTrackIds.every((id) => visibleAnnotationTrackIds.has(id)) &&
+      previous.orderedAnnotationTrackIds.length === orderedAnnotationTrackIds.length &&
+      previous.orderedAnnotationTrackIds.every((id, i) => id === orderedAnnotationTrackIds[i])
+    )
+      return;
+    canvas.setTabViewState(panel.id, tab.id, {
+      indexedAnnotationDraft: {
+        id: issuedRestoreCommand.id,
+        annotationPolicy: annotationMapperPolicy,
+        orderedAnnotationTrackIds: [...orderedAnnotationTrackIds],
+        visibleAnnotationTrackIds: visible,
+      },
+    });
+  }, [
+    annotationMapperPolicy,
+    committedViewRestoreId,
+    issuedRestoreCommand,
+    orderedAnnotationTrackIds,
+    tab.id,
+    visibleAnnotationTrackIds,
+  ]);
   const [savingPortableView, setSavingPortableView] = useState(false);
   const savePortableView = useCallback(async () => {
     const current = indexedStateRef.current;
@@ -1308,10 +1366,8 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     () => assemblyOverviewTextureReadRequestForAssembly(assembly, workspaceRoot),
     [assembly, workspaceRoot]
   );
-  const fullAssemblyReadinessRequired = indexedGenomeFullAssemblyReadinessRequired(
-    assemblyAnnotationProductsReady,
-    assemblyTextureSourceRequest
-  );
+  const fullAssemblyReadinessRequired =
+    assemblyAnnotationProductsReady && assemblyTextureSourceRequest !== null;
   const expectedPublishedAnnotationAssetGeneration =
     indexedState?.assemblyAssetGenerationsByTheme?.[annotationProductThemeMode];
   const activeAnnotationAssetGeneration = assemblyReferenceAssetGenerationForThemeV1(
@@ -1340,32 +1396,36 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       assemblyTextureSourceRequest,
       expectedPublishedAnnotationAssetGeneration,
     ]);
-  const admittedAssemblyAnnotationSceneRequest = indexedGenomeAdmittedAnnotationSceneRequest(
-    sessionShell?.assemblySearchSource,
-    indexedState?.assemblySearchSource
-  );
-  const viewerAnnotationSceneSourceRequest = indexedGenomeViewerAnnotationSceneRequest(
-    admittedAssemblyAnnotationSceneRequest,
-    assembly?.assemblyId,
-    completeAssemblyAnnotationSceneRequest
-  );
-  const initialAssemblyProductPreparationOptionsRef = useRef<
+  const admittedAssemblyAnnotationSceneRequest =
+    sessionShell?.assemblySearchSource ?? indexedState?.assemblySearchSource ?? null;
+  const viewerAnnotationSceneSourceRequest =
+    admittedAssemblyAnnotationSceneRequest?.assemblyId === assembly?.assemblyId
+      ? admittedAssemblyAnnotationSceneRequest
+      : completeAssemblyAnnotationSceneRequest;
+  const assemblyProductPreparationOptions = useMemo<
     Pick<
       PrepareCurrentAssemblyAnnotationProductSetOptions,
       'themeMode' | 'policy' | 'expectedGeneration'
     >
-  >({
-    themeMode: annotationProductThemeMode,
-    policy: { ...annotationMapperPolicy },
-    ...(activeAnnotationAssetGeneration
-      ? {
-          expectedGeneration: {
-            sourceFingerprint: activeAnnotationAssetGeneration.sourceFingerprint,
-            inventoryFingerprint: activeAnnotationAssetGeneration.inventoryFingerprint,
-          },
-        }
-      : {}),
-  });
+  >(
+    () => ({
+      themeMode: annotationProductThemeMode,
+      policy: { ...annotationMapperPolicy },
+      ...(activeAnnotationAssetGeneration
+        ? {
+            expectedGeneration: {
+              sourceFingerprint: activeAnnotationAssetGeneration.sourceFingerprint,
+              inventoryFingerprint: activeAnnotationAssetGeneration.inventoryFingerprint,
+            },
+          }
+        : {}),
+    }),
+    [activeAnnotationAssetGeneration, annotationMapperPolicy, annotationProductThemeMode]
+  );
+  const assemblyProductPreparationOptionsRef = useRef(assemblyProductPreparationOptions);
+  useLayoutEffect(() => {
+    assemblyProductPreparationOptionsRef.current = assemblyProductPreparationOptions;
+  }, [assemblyProductPreparationOptions]);
   const interactionPayloadEnabled = assemblySourceReady;
   const prepackedAnnotationSceneCache = useAssemblyPrepackedAnnotationSceneCache({
     interactionPayloadEnabled:
@@ -1480,45 +1540,42 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     setIndexedState,
   });
 
+  const laneAssemblyId = assembly?.assemblyId ?? manifest?.chrom ?? sourceChrom;
   const bamTrackRestore = usePersistedBamTracks({
     laneOwnerId: tab.id,
-    assemblyId: indexedGenomeLaneAssemblyId(assembly?.assemblyId, manifest?.chrom, sourceChrom),
-    assemblyDisplayName: indexedGenomeLaneAssemblyId(
-      assembly?.displayName,
-      manifest?.chrom,
-      sourceChrom
-    ),
+    assemblyId: laneAssemblyId,
+    assemblyDisplayName: assembly?.displayName ?? manifest?.chrom ?? sourceChrom,
     references: variantReferences,
-    persistedTracks: firstPresent(indexedState?.bamTracks, undefined, []),
+    persistedTracks: indexedState?.bamTracks ?? [],
     onChange: persistBamTracks,
   });
   const dataTrackRestore = usePersistedDataTracks({
     laneOwnerId: tab.id,
-    assemblyId: indexedGenomeLaneAssemblyId(assembly?.assemblyId, manifest?.chrom, sourceChrom),
-    persistedTracks: firstPresent(indexedState?.dataTracks, indexedState?.ucscTracks, []),
+    assemblyId: laneAssemblyId,
+    persistedTracks: indexedState?.dataTracks ?? indexedState?.ucscTracks ?? [],
     references: variantReferences,
-    pairedBamTracks: firstPresent(indexedState?.bamTracks, undefined, []),
+    pairedBamTracks: indexedState?.bamTracks ?? [],
     pairedSourcesReady: bamTrackRestore.status === 'ready',
     onChange: persistDataTracks,
   });
   usePersistedSignalReadPileupViews({
     laneOwnerId: tab.id,
-    assemblyId: indexedGenomeLaneAssemblyId(assembly?.assemblyId, manifest?.chrom, sourceChrom),
-    persistedViews: firstPresent(indexedState?.signalReadPileupViews, undefined, []),
+    assemblyId: laneAssemblyId,
+    persistedViews: indexedState?.signalReadPileupViews ?? [],
     sourcesReady: bamTrackRestore.status === 'ready' && dataTrackRestore.status === 'ready',
     onChange: persistSignalReadPileupViews,
   });
 
   const mutationNavigator = useMutationNavigator({
-    assemblyId: indexedGenomeLaneAssemblyId(assembly?.assemblyId, manifest?.chrom, sourceChrom),
+    assemblyId: laneAssemblyId,
     references: variantReferences,
     annotationManifests: mutationAnnotationManifests,
-    persistedSource: firstPresent(indexedState?.variantSource, undefined, null),
+    persistedSource: indexedState?.variantSource ?? null,
     onSourcePrepared: persistVariantSource,
   });
   usePersistedVariantTrack({
     laneOwnerId: tab.id,
-    assemblyId: indexedGenomeLaneAssemblyId(assembly?.assemblyId, manifest?.chrom, sourceChrom),
+    assemblyId: laneAssemblyId,
     source: mutationNavigator.source,
     onChange: persistVariantSource,
   });
@@ -1532,55 +1589,19 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   useEffect(() => {
     if (!sessionActivated) return;
     if (!workspace.loading && !workspaceRoot) {
-      claimIndexedGenomeOpen(tab.id)?.end({ outcome: 'refused', reason: 'source_unavailable' });
-      setPrepareError(
+      liveSession.refuse(
+        tab.id,
         userMessage('failure.open-a-project-containing-this-genome-before-indexing-it')
       );
-      setPrepareStatus('error');
       return;
     }
     if (workspace.loading || !workspaceRoot) return;
     if (assemblyIdeogramOnly) {
-      setSessionShell(null);
-      setPrepareLoadPhase('opening');
-      setPrepareError(null);
-      setPrepareStatus('ready');
-      setViewerLoadPhase('loading');
-      setViewerLoadError(null);
+      liveSession.showIdeogram(viewerPresentationOwnerKey);
       return;
     }
-
-    const previousOwner = lifecycleOwnerRef.current;
-    const lifecycle: NonNullable<typeof lifecycleOwnerRef.current> = {
-      source: viewerPresentationOwnerKey,
-      sessionId: null,
-      operation:
-        claimIndexedGenomeOpen(tab.id) ??
-        beginIndexedGenomeOpen(
-          !previousOwner
-            ? 'restored'
-            : previousOwner.source === viewerPresentationOwnerKey
-              ? 'retry'
-              : 'source_switch'
-        ),
-    };
-    lifecycleOwnerRef.current = lifecycle;
-
-    const manifestAtOpen = indexedStateRef.current?.manifest ?? null;
-    const continuingPresentedOwner =
-      viewerPresentationRef.current === viewerPresentationOwnerKey &&
-      assemblyReferenceKindRef.current === 'hosted';
-    if (!continuingPresentedOwner) {
-      viewerPresentationRef.current = null;
-    }
-
-    let isCurrent = true;
-    let activeSessionId: string | null = null;
-    let pendingSessionUpdate: GenomeSessionUpdate | null = null;
-    let terminalSessionUpdateSeen = false;
-    let recoveryPoll: ReturnType<typeof setInterval> | null = null;
-    let unsubscribe: (() => void) | null = null;
     let preparedAssemblyProduct: PreparedAssemblyAnnotationProductSet | null = null;
+    const manifestAtOpen = indexedStateRef.current?.manifest ?? null;
     const sourceBase = {
       sourcePath: genomeOpenSourcePath,
       workspaceRoot,
@@ -1588,30 +1609,6 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       sourceSizeBytes: genomeOpenSourceSizeBytes,
       chrom: sourceChrom,
     };
-
-    const stopRecoveryPoll = () => {
-      if (recoveryPoll === null) return;
-      clearInterval(recoveryPoll);
-      recoveryPoll = null;
-    };
-
-    const applyPreparationError = (message: string, tabState?: IndexedGenomeTabState) => {
-      terminalSessionUpdateSeen = true;
-      stopRecoveryPoll();
-      if (tabState) persistIndexedState(tabState, 'indexed-error');
-      if (viewerPresentationRef.current === viewerPresentationOwnerKey) {
-        setSessionShell((current) =>
-          current ? markGenomeSessionTrackError(current, 'sequence', message) : current
-        );
-        setPrepareError(null);
-        setPrepareStatus('ready');
-        return;
-      }
-      lifecycle.operation.end({ outcome: 'failed', reason: 'index' });
-      setPrepareError(toUserMessage(message, 'tracks.loadFailed'));
-      setPrepareStatus('error');
-    };
-
     const assemblyProductForSessionUpdate = (): PreparedAssemblyAnnotationProductSet | null => {
       const latestAdmitted = latestAdmittedAssemblyProductRef.current;
       if (
@@ -1623,223 +1620,72 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       }
       return preparedAssemblyProduct;
     };
-
-    const recoverSessionFromMain = async (sessionId: string) => {
-      if (terminalSessionUpdateSeen) return;
-      const latestShell = await platform().genome.getSession(sessionId);
-      if (terminalSessionUpdateSeen || !isCurrent || latestShell.sessionId !== activeSessionId) {
-        return;
-      }
-      if (latestShell.coordinateReady) lifecycle.operation.coordinateReady();
-      setSessionShell((current) => withoutSessionReadinessDemotion(current, latestShell));
-
-      if (latestShell.preparationError !== undefined) {
-        applyPreparationError(latestShell.preparationError, {
-          sourcePath: latestShell.sourcePath,
-          sourceSizeBytes: latestShell.sourceSizeBytes,
-          ...sourceTimestamps,
-          sourceExt: sourceExtForValidation,
-          chrom: latestShell.chrom,
-          error: latestShell.preparationError,
-        });
-        return;
-      }
-
-      const recoveredTabState = tabStateFromReadySessionShell({
-        shell: latestShell,
-        sourceExt: sourceExtForValidation,
-        sourceTimestamps,
-      });
-      if (!recoveredTabState) return;
-
-      terminalSessionUpdateSeen = true;
-      stopRecoveryPoll();
-      persistIndexedState(
-        tabStateWithPreparedAssemblyProduct(recoveredTabState, assemblyProductForSessionUpdate()),
-        'indexed'
-      );
-      setPrepareLoadPhase('opening');
-      setPrepareError(null);
-      setPrepareStatus('ready');
-    };
-
-    const startRecoveryPoll = (sessionId: string) => {
-      stopRecoveryPoll();
-      void recoverSessionFromMain(sessionId).catch(() => undefined);
-      recoveryPoll = setInterval(() => {
-        void recoverSessionFromMain(sessionId).catch(() => undefined);
-      }, 750);
-    };
-
-    setSessionShell(null);
-    setPrepareLoadPhase(manifestAtOpen ? 'opening' : 'indexing');
-    setPrepareError(null);
-    setViewerLoadError(null);
-    if (!continuingPresentedOwner) {
-      setPrepareStatus('preparing');
-      setViewerLoadPhase('loading');
-    }
-
-    const applySessionUpdate = (update: GenomeSessionUpdate) => {
-      const fingerprint = JSON.stringify(update);
-      if (fingerprint === lastAppliedSessionUpdateFingerprintRef.current) return;
-      lastAppliedSessionUpdateFingerprintRef.current = fingerprint;
-
-      if (update.shell.coordinateReady) lifecycle.operation.coordinateReady();
-      setSessionShell((current) => withoutSessionReadinessDemotion(current, update.shell));
-      setPrepareLoadPhase(update.prepareLoadPhase);
-
-      if (update.prepareStatus === 'ready') {
-        terminalSessionUpdateSeen = true;
-        stopRecoveryPoll();
-        if (update.tabState) {
-          persistIndexedState(
-            tabStateWithPreparedAssemblyProduct(update.tabState, assemblyProductForSessionUpdate()),
-            'indexed'
-          );
-        }
-        setPrepareError(null);
-        setPrepareStatus('ready');
-        return;
-      }
-
-      if (update.prepareStatus === 'error') {
-        const message = update.error ?? update.tabState?.error ?? 'Failed to index genome';
-        applyPreparationError(message, update.tabState);
-        return;
-      }
-
-      if (update.tabState)
-        persistIndexedState(
-          update.tabState,
-          update.tabState.manifest ? 'indexed' : 'indexed-pending'
+    const close = liveSession.open({
+      tabId: tab.id,
+      ownerKey: viewerPresentationOwnerKey,
+      hasManifest: Boolean(manifestAtOpen),
+      retainPresentation: assemblyReferenceKindRef.current === 'hosted',
+      restorationSource: { ...sourceBase, ...sourceTimestamps },
+      projectReadyState: (state) =>
+        tabStateWithPreparedAssemblyProduct(state, assemblyProductForSessionUpdate()),
+      persist: persistIndexedState,
+      prepareSource: async () => {
+        const persistedAtOpen = indexedStateRef.current;
+        const portableAdmissionReady = Boolean(
+          assembly &&
+          persistedAtOpen?.assemblyAnnotationProductsReadiness === 'ready' &&
+          /^[0-9a-f]{64}$/.test(persistedAtOpen.assemblyPortableBundleFingerprint ?? '')
         );
-      setPrepareStatus('preparing');
-    };
-
-    const openPreparedSession = async () => {
-      const persistedAtOpen = indexedStateRef.current;
-      const portableAdmissionReady = Boolean(
-        assembly &&
-        persistedAtOpen?.assemblyAnnotationProductsReadiness === 'ready' &&
-        /^[0-9a-f]{64}$/.test(persistedAtOpen.assemblyPortableBundleFingerprint ?? '')
-      );
-      const productReady = assembly
-        ? portableAdmissionReady
-          ? {
-              assembly,
-              ...(persistedAtOpen?.assemblySearchSource
-                ? { searchSource: persistedAtOpen.assemblySearchSource }
-                : {}),
-              ...(persistedAtOpen?.assemblyAssetGeneration
-                ? { generation: persistedAtOpen.assemblyAssetGeneration }
-                : {}),
-              ...(persistedAtOpen?.assemblyAnnotationTrackTypes
-                ? { trackTypes: persistedAtOpen.assemblyAnnotationTrackTypes }
-                : {}),
-              annotationProductsReadiness: 'ready' as const,
-              searchReadiness:
-                persistedAtOpen?.assemblySearchReadiness === 'ready'
-                  ? ('ready' as const)
-                  : ('pending' as const),
-            }
-          : await prepareCurrentAssemblyAnnotationProductSet(assembly, {
-              workspaceRoot,
-              ...initialAssemblyProductPreparationOptionsRef.current,
-            })
-        : null;
-      if (!isCurrent) return;
-      preparedAssemblyProduct = productReady;
-      const openedManifest = productReady
-        ? (productReady.assembly.chromosomes.find((chromosome) => chromosome.chrom === sourceChrom)
-            ?.manifest ?? null)
-        : manifestAtOpen;
-      const source: GenomeOpenSource = {
-        ...sourceBase,
-        ...(openedManifest ? { manifest: openedManifest } : {}),
-        intent: assembly
-          ? {
-              kind: 'reference-assembly',
-              annotationProductsReadiness: productReady?.annotationProductsReadiness ?? 'pending',
-              searchReadiness: productReady?.searchReadiness ?? 'pending',
-              ...(productReady?.searchSource ? { searchSource: productReady.searchSource } : {}),
-              ...(productReady?.generation ? { assetGeneration: productReady.generation } : {}),
-            }
-          : { kind: 'reference-single' },
-      };
-
-      unsubscribe = platform().on('genome:sessionUpdated', (payload) => {
-        const update = payload as GenomeSessionUpdate;
-        if (!isCurrent) return;
-        if (activeSessionId === null && update.shell.sourcePath === genomeOpenSourcePath) {
-          pendingSessionUpdate = update;
-          return;
-        }
-        if (update.sessionId !== activeSessionId) return;
-        applySessionUpdate(update);
-      });
-
-      try {
-        const shell = await platform().genome.open(source);
-        if (!isCurrent) {
-          await platform()
-            .genome.closeSession(shell.sessionId)
-            .catch(() => false);
-          return;
-        }
-        activeSessionId = shell.sessionId;
-        lifecycle.sessionId = shell.sessionId;
-        if (shell.coordinateReady) lifecycle.operation.coordinateReady();
-        setSessionShell(shell);
-        if (pendingSessionUpdate?.sessionId === shell.sessionId) {
-          const update = pendingSessionUpdate;
-          pendingSessionUpdate = null;
-          applySessionUpdate(update);
-        }
-        if (!terminalSessionUpdateSeen) startRecoveryPoll(shell.sessionId);
-      } catch (err) {
-        if (!isCurrent) return;
-        lifecycle.operation.end(
-          isIndexedSourceUnavailable(err)
-            ? { outcome: 'refused', reason: 'source_unavailable' }
-            : { outcome: 'failed', reason: 'session' }
-        );
-        const message = toUserMessage(err, 'tracks.loadFailed');
-        const failed: IndexedGenomeTabState = {
-          sourcePath: genomeOpenSourcePath,
-          sourceSizeBytes: genomeOpenSourceSizeBytes,
-          ...sourceTimestamps,
-          sourceExt: extensionForPath(genomeOpenSourcePath),
-          chrom: initialIndexedState?.chrom ?? fileName.replace(/\.[^.]+$/, ''),
-          error: message,
+        const productReady = assembly
+          ? portableAdmissionReady
+            ? {
+                assembly,
+                ...(persistedAtOpen?.assemblySearchSource
+                  ? { searchSource: persistedAtOpen.assemblySearchSource }
+                  : {}),
+                ...(persistedAtOpen?.assemblyAssetGeneration
+                  ? { generation: persistedAtOpen.assemblyAssetGeneration }
+                  : {}),
+                ...(persistedAtOpen?.assemblyAnnotationTrackTypes
+                  ? { trackTypes: persistedAtOpen.assemblyAnnotationTrackTypes }
+                  : {}),
+                annotationProductsReadiness: 'ready' as const,
+                searchReadiness:
+                  persistedAtOpen?.assemblySearchReadiness === 'ready'
+                    ? ('ready' as const)
+                    : ('pending' as const),
+              }
+            : await prepareCurrentAssemblyAnnotationProductSet(assembly, {
+                workspaceRoot,
+                ...assemblyProductPreparationOptionsRef.current,
+              })
+          : null;
+        preparedAssemblyProduct = productReady;
+        const openedManifest = productReady
+          ? (productReady.assembly.chromosomes.find(
+              (chromosome) => chromosome.chrom === sourceChrom
+            )?.manifest ?? null)
+          : manifestAtOpen;
+        const source: GenomeOpenSource = {
+          ...sourceBase,
+          ...(openedManifest ? { manifest: openedManifest } : {}),
+          intent: assembly
+            ? {
+                kind: 'reference-assembly',
+                annotationProductsReadiness: productReady?.annotationProductsReadiness ?? 'pending',
+                searchReadiness: productReady?.searchReadiness ?? 'pending',
+                ...(productReady?.searchSource ? { searchSource: productReady.searchSource } : {}),
+                ...(productReady?.generation ? { assetGeneration: productReady.generation } : {}),
+              }
+            : { kind: 'reference-single' },
         };
-        persistIndexedState(failed, 'indexed-error');
-        setPrepareError(message);
-        setPrepareStatus('error');
-      }
-    };
 
-    void openPreparedSession();
-
-    return () => {
-      isCurrent = false;
-      lifecycle.sessionId = null;
-      lifecycle.operation.end(
-        mountedRef.current
-          ? { outcome: 'superseded', reason: 'superseded' }
-          : { outcome: 'cancelled', reason: 'closed' }
-      );
-      stopRecoveryPoll();
-      unsubscribe?.();
-      const sessionId = activeSessionId;
-      activeSessionId = null;
-      if (sessionId) {
-        void platform()
-          .genome.closeSession(sessionId)
-          .catch(() => false);
-      }
-    };
+        return source;
+      },
+    });
+    return () => close(mountedRef.current ? 'superseded' : 'closed');
   }, [
+    liveSession,
     assembly?.assemblyId,
     assemblyIdeogramOnly,
     genomeOpenSourcePath,
@@ -1857,74 +1703,8 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   useEffect(() => {
     if (!sessionShell?.openReady) return;
     const source = genomeSessionCapabilityUpgradeSource({ indexedState, workspaceRoot });
-    if (!source || source.intent.kind !== 'reference-assembly') return;
-    const requestedSearchReadiness = source.intent.searchReadiness;
-    const alreadyAdmitted =
-      sessionShell.assemblyAnnotationProductsReadiness === 'ready' &&
-      (requestedSearchReadiness !== 'ready' || sessionShell.assemblySearchReadiness === 'ready') &&
-      sessionShell.assemblyAssetGeneration?.sourceFingerprint ===
-        source.intent.assetGeneration?.sourceFingerprint &&
-      sessionShell.assemblyAssetGeneration?.inventoryFingerprint ===
-        source.intent.assetGeneration?.inventoryFingerprint;
-    if (alreadyAdmitted) return;
-
-    const requestKey = [
-      sessionShell.sessionId,
-      source.intent.assetGeneration?.sourceFingerprint,
-      source.intent.assetGeneration?.inventoryFingerprint,
-      requestedSearchReadiness,
-    ].join(':');
-    if (requestedCapabilityUpgradeKeyRef.current === requestKey) return;
-    requestedCapabilityUpgradeKeyRef.current = requestKey;
-    const sessionId = sessionShell.sessionId;
-    const queued = capabilityUpgradeTailRef.current
-      .catch(() => undefined)
-      .then(async () => {
-        const upgraded = await platform().genome.upgradeSessionCapabilities(sessionId, source);
-        if (
-          mountedRef.current &&
-          currentSessionIdRef.current === sessionId &&
-          requestedCapabilityUpgradeKeyRef.current === requestKey
-        ) {
-          setSessionShell((current) => {
-            if (current?.sessionId !== sessionId || upgraded.sessionId !== sessionId)
-              return current;
-            if (
-              (current.assemblyAnnotationProductsReadiness === 'ready' &&
-                upgraded.assemblyAnnotationProductsReadiness !== 'ready') ||
-              (current.assemblySearchReadiness === 'ready' &&
-                upgraded.assemblySearchReadiness !== 'ready')
-            ) {
-              return current;
-            }
-            return upgraded;
-          });
-        }
-      })
-      .catch((error) => {
-        if (requestedCapabilityUpgradeKeyRef.current === requestKey) {
-          requestedCapabilityUpgradeKeyRef.current = null;
-        }
-        if (mountedRef.current && currentSessionIdRef.current === sessionId) {
-          setHostedBackgroundPreparation({
-            status: 'failed',
-            message: toUserMessage(
-              error,
-              'failure.prepared-genome-capabilities-could-not-be-admitted'
-            ),
-          });
-        }
-      });
-    capabilityUpgradeTailRef.current = queued;
-  }, [
-    indexedState,
-    sessionShell?.assemblyAnnotationProductsReadiness,
-    sessionShell?.assemblyAssetGeneration,
-    sessionShell?.assemblySearchReadiness,
-    sessionShell?.openReady,
-    sessionShell?.sessionId,
-    workspaceRoot,
-  ]);
+    if (source) liveSession.requestCapabilities(source);
+  }, [indexedState, liveSession, sessionShell, workspaceRoot]);
 
   const loadRange = useCallback(
     (
@@ -1943,7 +1723,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       setRangeError(null);
       if (options.commitViewport ?? true) {
         const viewerCommandId = ++viewportCommandIdRef.current;
-        lifecycleOwnerRef.current?.operation.acceptViewport(viewerCommandId);
+        liveSession.acceptViewport(viewerCommandId);
         pendingIndexedViewportCommitRef.current = viewerCommandId;
         setViewportCommand({
           id: viewerCommandId,
@@ -1952,7 +1732,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         });
       }
     },
-    [length, manifest, windowSize]
+    [length, liveSession, manifest, windowSize]
   );
 
   useEffect(() => {
@@ -1971,7 +1751,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
   const goToInputPosition = () => {
     const parsed = parseIndexedCoordinateInput(positionInput);
     if (parsed === null) {
-      lifecycleOwnerRef.current?.operation.refuseViewport();
+      liveSession.refuseViewport();
       useToastStore
         .getState()
         .addToast(userMessage('notice.enter-one-assembly-coordinate-using-numbers-only'), {
@@ -2018,11 +1798,9 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
 
   const markVisibleTrackError = useCallback(
     (kind: GenomeTrackDescriptor['kind'], message: string) => {
-      setSessionShell((current) =>
-        current ? markGenomeSessionTrackError(current, kind, message) : current
-      );
+      liveSession.trackError(liveSnapshot.generation, kind, message);
     },
-    []
+    [liveSession, liveSnapshot.generation]
   );
 
   const loadPhase = computeLoadPhase({
@@ -2031,28 +1809,20 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     viewerLoadPhase,
     hasManifest: !!manifest,
   });
-  const {
-    visualChrom,
-    displayedChrom,
-    canShowViewer,
-    canNavigate,
-    sequenceSearchReady,
-    assemblyAnnotationSearchNotApplicable,
-    assemblyAnnotationSearchReady,
-  } = indexedGenomeTabViewerGate({
-    chrom: indexedState?.chrom,
-    manifestChrom: manifest?.chrom,
-    sourceChrom,
-    hasManifest: Boolean(manifest),
-    length,
-    loadPhase,
-    assemblySourceReady,
-    assemblyAdmissionReady,
-    hasAssembly: Boolean(assembly),
-    sessionSearchReadiness: sessionShell?.assemblySearchReadiness,
-    indexedSearchReadiness: indexedState?.assemblySearchReadiness,
-    sessionSearchSourceDefined: sessionShell?.assemblySearchSource !== undefined,
-  });
+  const visualChrom = indexedState?.chrom ?? manifest?.chrom ?? sourceChrom;
+  const displayedChrom = indexedState?.chrom ?? manifest?.chrom ?? visualChrom;
+  const canShowViewer = Boolean(manifest && length > 0);
+  const canNavigate = canShowViewer && loadPhase === 'ready';
+  const sequenceSearchReady = canNavigate && assemblySourceReady && assemblyAdmissionReady;
+  const assemblyAnnotationSearchNotApplicable =
+    Boolean(assembly) &&
+    (sessionShell?.assemblySearchReadiness === 'not-applicable' ||
+      indexedState?.assemblySearchReadiness === 'not-applicable');
+  const assemblyAnnotationSearchReady =
+    !assembly ||
+    sessionShell?.assemblySearchReadiness === 'ready' ||
+    (sessionShell?.assemblySearchReadiness === undefined &&
+      sessionShell?.assemblySearchSource !== undefined);
   const userAnnotations = indexedState?.userAnnotations ?? EMPTY_INDEXED_USER_ANNOTATIONS;
   const userAnnotationDataset = useMemo(
     () => indexedUserAnnotationDataset(userAnnotations, assembly),
@@ -2639,7 +2409,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       });
       const viewport = mutationViewport({ globalRange, chromosomeGlobalRange });
       const viewerCommandId = ++viewportCommandIdRef.current;
-      lifecycleOwnerRef.current?.operation.acceptViewport(viewerCommandId);
+      liveSession.acceptViewport(viewerCommandId);
       pendingIndexedViewportCommitRef.current = viewerCommandId;
       setViewportCommand({
         id: viewerCommandId,
@@ -2653,7 +2423,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       });
       selectMutationVariant(variant.id);
     },
-    [assembly, canNavigate, displayedChrom, length, selectMutationVariant]
+    [assembly, canNavigate, displayedChrom, length, liveSession, selectMutationVariant]
   );
   const sceneViewport = useMemo<IndexedGenomeSceneViewport | null>(() => {
     if (length <= 0) return null;
@@ -2698,7 +2468,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       });
       const nextViewportId = ++viewportCommandIdRef.current;
       const nextHighlightId = ++searchHighlightIdRef.current;
-      lifecycleOwnerRef.current?.operation.acceptViewport(nextViewportId);
+      liveSession.acceptViewport(nextViewportId);
       pendingIndexedViewportCommitRef.current = nextViewportId;
       setViewportCommand({ id: nextViewportId, start: zoomed.start, end: zoomed.end });
       setSearchHighlight({
@@ -2714,7 +2484,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         ...(match.protein?.segments?.length ? { proteinSegments: match.protein.segments } : {}),
       });
     },
-    [canNavigate, length, liveViewportRange, rangeEnd, rangeStart, viewportCommand]
+    [canNavigate, length, liveSession, liveViewportRange, rangeEnd, rangeStart, viewportCommand]
   );
 
   const [viewerWidthPx, setViewerWidthPx] = useState(0);
@@ -2787,6 +2557,13 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     workspaceFolders,
     openPrimerDocument,
   });
+  const handleCameraSample = useCallback(
+    (range: Readonly<{ start: number; end: number }>) => {
+      liveViewportRangeRef.current = range;
+      indexedTools.onCameraSample(range);
+    },
+    [indexedTools.onCameraSample]
+  );
   primerBindingAtHitRef.current = indexedTools.bindingAtHit;
 
   const { openStructure } = indexedTools;
@@ -2824,19 +2601,12 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     translateClickedCds,
   ]);
 
-  const searchSources = indexedGenomeSearchSources({
-    completeAssemblyRequest: completeAssemblyAnnotationSceneRequest,
-    annotationIndex,
-    isActive,
-    assemblySearchSource: sessionShell?.assemblySearchSource,
-    assemblySequenceSearchSource,
-  });
   const search = useGenomeSearch({
     manifest,
     chrom: displayedChrom,
-    annotationIndex: searchSources.annotationIndex,
-    assemblyAnnotationSearchSource: searchSources.assemblyAnnotationSearchSource,
-    assemblySequenceSearchSource: searchSources.assemblySequenceSearchSource,
+    annotationIndex: completeAssemblyAnnotationSceneRequest ? null : annotationIndex,
+    assemblyAnnotationSearchSource: isActive ? (sessionShell?.assemblySearchSource ?? null) : null,
+    assemblySequenceSearchSource: isActive ? assemblySequenceSearchSource : null,
     annotationIndexError: null,
     visibleAnnotationTrackIds,
     onJumpToMatch: handleJumpToSearchResult,
@@ -2893,6 +2663,143 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
     }
   );
 
+  const contactResource = useContactProjectionSource(
+    indexedState?.comparisonProjection ? undefined : indexedState?.contactProjection,
+    assembly?.chromosomes ?? []
+  );
+  const contactProjection =
+    contactResource.status === 'ready' ? contactResource.value.projection : null;
+  const contactSourceHash = indexedState?.contactProjection?.source.sha256;
+  const contactProjectionId = contactProjection?.id;
+  const handleContactCameraChange = useCallback(
+    (camera: ContactCamera) => {
+      const latestTab = Object.values(useCanvasStore.getState().panels)
+        .flatMap((panel) => panel.tabs)
+        .find((candidate) => candidate.id === tab.id);
+      const current = latestTab?.indexedGenome;
+      if (
+        !current?.contactProjection ||
+        current.contactProjection.source.sha256 !== contactSourceHash ||
+        camera.projectionId !== contactProjectionId
+      )
+        return;
+      const next = {
+        ...current,
+        contactProjection: { ...current.contactProjection, camera: { ...camera } },
+      };
+      const panel = Object.entries(useCanvasStore.getState().panels).find(([, panel]) =>
+        panel.tabs.some((candidate) => candidate.id === tab.id)
+      );
+      if (!panel) return;
+      indexedStateRef.current = next;
+      setIndexedState(next);
+      useCanvasStore.getState().updateTab(panel[0], tab.id, { indexedGenome: next });
+    },
+    [contactProjectionId, contactSourceHash, tab.id]
+  );
+
+  const comparisonResource = useComparisonProjectionSource(
+    indexedState?.contactProjection ? undefined : indexedState?.comparisonProjection,
+    assembly?.chromosomes ?? []
+  );
+  const comparisonProjection =
+    comparisonResource.status === 'ready' ? comparisonResource.projection : null;
+  const comparisonSourceHash = indexedState?.comparisonProjection?.source.sha256;
+  const comparisonProjectionId = comparisonProjection?.id;
+  const handleComparisonCameraChange = useCallback(
+    (camera: ComparisonCamera) => {
+      const panel = Object.entries(useCanvasStore.getState().panels).find(([, value]) =>
+        value.tabs.some((candidate) => candidate.id === tab.id)
+      );
+      const current = panel?.[1].tabs.find((candidate) => candidate.id === tab.id)?.indexedGenome;
+      if (
+        !panel ||
+        !current?.comparisonProjection ||
+        current.contactProjection ||
+        current.comparisonProjection.source.sha256 !== comparisonSourceHash ||
+        camera.projectionId !== comparisonProjectionId
+      )
+        return;
+      const next = {
+        ...current,
+        comparisonProjection: { ...current.comparisonProjection, camera: { ...camera } },
+      };
+      indexedStateRef.current = next;
+      setIndexedState(next);
+      useCanvasStore.getState().updateTab(panel[0], tab.id, { indexedGenome: next });
+    },
+    [comparisonProjectionId, comparisonSourceHash, tab.id]
+  );
+  const nativeProjectionError =
+    indexedState?.contactProjection && indexedState?.comparisonProjection
+      ? 'A genome view can use only one native coordinate projection at a time.'
+      : contactResource.status === 'error'
+        ? contactResource.message
+        : comparisonResource.status === 'error'
+          ? comparisonResource.message
+          : null;
+  const nativeProjectionLoading =
+    contactResource.status === 'loading' || comparisonResource.status === 'loading';
+
+  const indexedLayers = useIndexedSequenceDataLayers(tab, indexedState);
+
+  const trackViewSession = useTrackViewSessionSource(tab, {
+    referenceName: assembly?.displayName ?? tab.label,
+    readyForDirtyCheck:
+      Boolean(assembly) &&
+      liveViewportRange !== null &&
+      visibleAnnotationTrackIds !== null &&
+      orderedAnnotationTrackIds !== null &&
+      bamTrackRestore.status === 'ready' &&
+      dataTrackRestore.status === 'ready' &&
+      !nativeProjectionError &&
+      !nativeProjectionLoading &&
+      indexedLayers.ready &&
+      (!portableViewRestoreCommand || committedViewRestoreId === portableViewRestoreCommand.id),
+    capturePortableReference: async () => {
+      const current = indexedStateRef.current;
+      if (!current) throw new Error('The reference is still opening.');
+      return portableReferenceFromIndexedGenome(current);
+    },
+    capture: () => {
+      const current = indexedStateRef.current;
+      if (!current) throw new Error('The reference is still opening.');
+      const visible = visibleAnnotationTrackIds ?? new Set<string>();
+      const order = orderedAnnotationTrackIds ?? [...(current.assemblyAnnotationTrackTypes ?? [])];
+      const viewport = liveViewportRangeRef.current ?? displayedViewportRange;
+      const savedViewport = normalizeIndexedViewportForPersistence(viewport, length);
+      if (!savedViewport) throw new Error('The displayed view has no valid viewport.');
+      const liveLanes = useLaneContractStore.getState().lanesForOwner(tab.id);
+      const sequenceDataLayers = indexedLayers.capture();
+      return {
+        reference: trackViewReference(current),
+        ...(sequenceDataLayers ? { sequenceDataLayers } : {}),
+        viewport: savedViewport,
+        ...(current.contactProjection ? { contactProjection: current.contactProjection } : {}),
+        ...(current.comparisonProjection
+          ? { comparisonProjection: current.comparisonProjection }
+          : {}),
+        scope: current.scope ?? { kind: 'all' },
+        annotation: {
+          policy: { ...annotationMapperPolicy },
+          orderedTrackIds: [...order],
+          visibilityByTrackId: Object.fromEntries(order.map((id) => [id, visible.has(id)])),
+        },
+        dataTracks: liveLanes.flatMap((lane) => {
+          const track = indexedGenomeDataTrackFromLane(lane);
+          return track ? [track] : [];
+        }),
+        bamTracks: current.bamTracks ?? [],
+        signalReadPileupViews: liveLanes.flatMap((lane) => {
+          const view = indexedGenomeSignalReadPileupViewFromLane(lane);
+          return view ? [view] : [];
+        }),
+        ...(current.variantSource ? { variantSource: current.variantSource } : {}),
+        ...trackViewUserLayers(current),
+      };
+    },
+  });
+
   return (
     <IndexedGenomeTabShell
       sessionScene={sessionScene}
@@ -2944,74 +2851,37 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         savingPortableView={savingPortableView}
         onSavePortableView={() => void savePortableView()}
         dataRestoreIssues={[
+          ...indexedLayers.trackControls.errors.map((message) => ({
+            trackId: 'saved-data-layer',
+            label: 'Data layer',
+            message,
+          })),
           ...dataTrackRestore.issues,
           ...bamTrackRestore.issues.filter((issue) => issue.kind === 'remote-signal'),
         ]}
         featureDetailsState={featureDetailsState}
         viewActions={
-          assembly ? (
-            <TrackViewActions
-              readyForDirtyCheck={
-                liveViewportRange !== null &&
-                visibleAnnotationTrackIds !== null &&
-                orderedAnnotationTrackIds !== null &&
-                bamTrackRestore.status === 'ready' &&
-                dataTrackRestore.status === 'ready' &&
-                (!portableViewRestoreCommand ||
-                  committedViewRestoreId === portableViewRestoreCommand.id)
-              }
-              isActive={isActive}
-              tab={tab}
-              referenceName={assembly.displayName}
-              capturePortableReference={async () => {
-                const current = indexedStateRef.current;
-                if (!current) throw new Error('The reference is still opening.');
-                return portableReferenceFromIndexedGenome(current);
-              }}
-              capture={() => {
-                const current = indexedStateRef.current;
-                if (!current) throw new Error('The reference is still opening.');
-                const visible = visibleAnnotationTrackIds ?? new Set<string>();
-                const order = orderedAnnotationTrackIds ?? [
-                  ...(current.assemblyAnnotationTrackTypes ?? []),
-                ];
-                const viewport = liveViewportRangeRef.current ?? displayedViewportRange;
-                const savedViewport = normalizeIndexedViewportForPersistence(viewport, length);
-                if (!savedViewport) throw new Error('The displayed view has no valid viewport.');
-                const liveLanes = useLaneContractStore.getState().lanesForOwner(tab.id);
-                return {
-                  reference: trackViewReference(current),
-                  viewport: savedViewport,
-                  scope: current.scope ?? { kind: 'all' },
-                  annotation: {
-                    policy: { ...annotationMapperPolicy },
-                    orderedTrackIds: [...order],
-                    visibilityByTrackId: Object.fromEntries(
-                      order.map((id) => [id, visible.has(id)])
-                    ),
-                  },
-                  dataTracks: liveLanes.flatMap((lane) => {
-                    const track = indexedGenomeDataTrackFromLane(lane);
-                    return track ? [track] : [];
-                  }),
-                  bamTracks: current.bamTracks ?? [],
-                  signalReadPileupViews: liveLanes.flatMap((lane) => {
-                    const view = indexedGenomeSignalReadPileupViewFromLane(lane);
-                    return view ? [view] : [];
-                  }),
-                  ...(current.variantSource ? { variantSource: current.variantSource } : {}),
-                  ...trackViewUserLayers(current),
-                };
-              }}
-            />
+          assembly && trackViewSession ? (
+            <TrackViewActions tab={tab} session={trackViewSession} isActive={isActive} />
           ) : undefined
         }
       />
       <IndexedGenomeTabRuntime
+        dataLayerTracks={indexedLayers.tracks}
+        dataLayerControls={indexedLayers.trackControls}
+        annotationColorsByIdentity={indexedLayers.annotationColorsByIdentity}
+        missingAnnotationColor={indexedLayers.missingColor}
         tabId={tab.id}
         allowAutomaticSignalReadPileupViews={!tab.trackView && !portableViewRestoreCommand}
+        comparisonProjection={comparisonProjection}
+        comparisonCamera={indexedState?.comparisonProjection?.camera}
+        onComparisonCameraChange={handleComparisonCameraChange}
+        contactProjection={contactProjection}
+        contactCamera={indexedState?.contactProjection?.camera}
+        contactUnit={contactResource.status === 'ready' ? contactResource.value.unit : undefined}
+        onContactCameraChange={handleContactCameraChange}
         assembly={assembly}
-        canShowViewer={canShowViewer}
+        canShowViewer={canShowViewer && !nativeProjectionLoading && !nativeProjectionError}
         rangeStatus={rangeStatus}
         rangeError={toOptionalUserMessage(rangeError)}
         manifest={manifest}
@@ -3040,27 +2910,9 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
               }
             : null
         }
-        onViewerLoadPhase={(phase, message) => {
-          if (phase === 'ready') {
-            viewerPresentationRef.current = viewerPresentationOwnerKey;
-          }
-          const owner = lifecycleOwnerRef.current;
-          if (
-            phase === 'error' &&
-            owner?.sessionId &&
-            owner.sessionId === sessionShell?.sessionId
-          ) {
-            owner.operation.end({ outcome: 'failed', reason: 'renderer' });
-          }
-          setViewerLoadPhase(phase);
-          setViewerLoadError(
-            phase === 'error'
-              ? message != null
-                ? toUserMessage(message, 'tracks.loadFailed')
-                : null
-              : null
-          );
-        }}
+        onViewerLoadPhase={(phase, message) =>
+          liveSession.viewerPhase(liveSnapshot.generation, phase, message)
+        }
         onTrackError={markVisibleTrackError}
         onFeatureDetailsStateChange={setFeatureDetailsState}
         assemblyChromIds={assemblyChromIds}
@@ -3080,12 +2932,14 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         allocateAnnotationMapperPolicyRequestId={allocateAnnotationMapperPolicyRequestId}
         requireFullAssemblyReadiness={fullAssemblyReadinessRequired}
         allowTrackOnlyInteraction={allowTrackOnlyInteraction}
-        loadPhase={loadPhase}
+        loadPhase={
+          nativeProjectionError ? 'error' : nativeProjectionLoading ? 'opening' : loadPhase
+        }
         visualChrom={visualChrom}
         fileName={fileName}
         sourceSizeBytes={indexedState?.sourceSizeBytes}
         tabFileSizeBytes={tab.fileSizeBytes}
-        prepareError={toOptionalUserMessage(prepareError)}
+        prepareError={toOptionalUserMessage(nativeProjectionError ?? prepareError)}
         viewerLoadError={toOptionalUserMessage(viewerLoadError)}
         sequenceSearchReady={sequenceSearchReady}
         search={search}
@@ -3094,7 +2948,7 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
         mutationNavigator={mutationNavigator}
         onSelectMutation={handleSelectMutation}
         sequenceOverlays={indexedTools.sequenceOverlays}
-        onCameraSample={indexedTools.onCameraSample}
+        onCameraSample={handleCameraSample}
         toolRail={indexedTools.toolRail}
         drawerSlot={indexedTools.drawerSlot}
         onViewerWidthChange={setViewerWidthPx}
@@ -3242,52 +3096,4 @@ export function IndexedGenomeTab({ tab, isActive = true }: IndexedGenomeTabProps
       />
     </IndexedGenomeTabShell>
   );
-}
-
-function markGenomeSessionTrackError(
-  shell: GenomeSessionShell,
-  kind: GenomeTrackDescriptor['kind'],
-  message: string
-): GenomeSessionShell {
-  return {
-    ...shell,
-    tracks: shell.tracks.map((track) =>
-      track.kind === kind
-        ? {
-            ...track,
-            state: 'error',
-            userState: 'Needs attention',
-            message,
-          }
-        : track
-    ),
-  };
-}
-
-function tabStateFromReadySessionShell(input: {
-  shell: GenomeSessionShell;
-  sourceExt: string;
-  sourceTimestamps: Pick<IndexedGenomeTabState, 'sourceMtimeMs' | 'sourceCtimeMs'>;
-}): IndexedGenomeTabState | null {
-  const { shell } = input;
-  if (!shell.openReady) return null;
-  if (shell.validationState !== 'strong_match') return null;
-  if (!shell.coordinateReady || !shell.manifest || typeof shell.length !== 'number') return null;
-
-  return {
-    sourcePath: shell.sourcePath,
-    sourceSizeBytes: shell.sourceSizeBytes,
-    ...input.sourceTimestamps,
-    sourceExt: input.sourceExt,
-    chrom: shell.chrom,
-    manifest: {
-      ...shell.manifest,
-      length: shell.length,
-    },
-    metadata: {
-      length: shell.length,
-      circular: shell.manifest.circular ?? false,
-    },
-    indexedAt: Date.now(),
-  };
 }

@@ -1,3 +1,4 @@
+import { DOWNLOAD_OPEN_PENDING, LOCAL_DOWNLOAD_OPEN_PENDING } from './download-open-settings';
 import {
   publishWorkspaceSyncRestoreTelemetry,
   purgeWorkspaceSyncRestoreTelemetry,
@@ -25,6 +26,7 @@ import {
   ANALYTICS_ORGANIZATION_GROUP,
   acceptIdentityContext,
   classifyInternalOperator,
+  classifyTelemetryOrigin,
   sanitizePostHogSdkEvent,
   type AnalyticsConsentBasis,
   type AnalyticsIdentityContext,
@@ -333,11 +335,6 @@ export function registerAnalyticsHandlers(
       await setMainAnalyticsConsentWithinPolicy(enabled);
     },
   });
-
-  mainIpc.handle('analytics:setOptIn', async (_event, enabled: unknown) => {
-    if (typeof enabled !== 'boolean') return;
-    await setMainAnalyticsConsentWithinPolicy(enabled);
-  });
 }
 
 async function setMainAnalyticsConsentWithinPolicy(enabled: boolean): Promise<void> {
@@ -394,6 +391,9 @@ export function persistAnalyticsConsent(
     statement.run('analytics_consent_version', ANALYTICS_CONSENT_VERSION, updatedAt);
     statement.run('analytics_consent_basis', committedBasis, updatedAt);
     if (!enabled) {
+      database
+        .prepare('DELETE FROM settings WHERE key IN (?, ?)')
+        .run(DOWNLOAD_OPEN_PENDING, LOCAL_DOWNLOAD_OPEN_PENDING);
       statement.run(FEEDBACK_CONSENT_SCOPE, randomUUID(), updatedAt);
       database.prepare('DELETE FROM settings WHERE key = ?').run(OPTIONAL_CONTEXT_KEY);
 
@@ -486,20 +486,6 @@ function sameProperties(a: object, b: object): boolean {
   return sorted(a) === sorted(b);
 }
 
-function optionalClassification(): OptionalTelemetryOrigin['classification'] {
-  return runtimeConfig?.isSynthetic ||
-    ['canary', 'ci'].includes(runtimeConfig?.telemetryActor ?? '')
-    ? 'synthetic'
-    : runtimeConfig?.telemetryActor === 'maintainer' ||
-        ['local', 'development', 'test'].includes(APP_BUILD.kind)
-      ? 'private'
-      : APP_BUILD.kind === 'release' &&
-          runtimeConfig?.environment === 'production' &&
-          runtimeConfig.telemetryActor === 'user'
-        ? 'eligible_release'
-        : 'unknown';
-}
-
 function bindAcceptedOptionalContext(identity: AnalyticsIdentityContext): void {
   const live = acceptedOptionalContext;
   acceptedOptionalContext = null;
@@ -521,7 +507,7 @@ function bindAcceptedOptionalContext(identity: AnalyticsIdentityContext): void {
       if (!consentScope || !FEEDBACK_SCOPE_RE.test(consentScope)) consentScope = randomUUID();
       const raw = get(OPTIONAL_CONTEXT_KEY);
       const previous = raw ? (JSON.parse(raw) as AcceptedOptionalContext) : null;
-      const classification = optionalClassification();
+      const classification = classifyTelemetryOrigin(runtimeConfig, APP_BUILD.kind);
       const runtimeProperties = originalRuntimeProperties();
       const canReuse = mayResumePersistedContext || (live !== null && raw === JSON.stringify(live));
       const resume =
@@ -582,7 +568,8 @@ function currentOptionalContext(): AcceptedOptionalContext | null {
       get('analytics_consent_version') !== ANALYTICS_CONSENT_VERSION ||
       get(FEEDBACK_CONSENT_SCOPE) !== acceptedOptionalContext.consentScope ||
       get(OPTIONAL_CONTEXT_KEY) !== JSON.stringify(acceptedOptionalContext) ||
-      optionalClassification() !== acceptedOptionalContext.classification
+      classifyTelemetryOrigin(runtimeConfig, APP_BUILD.kind) !==
+        acceptedOptionalContext.classification
     )
       return null;
     return acceptedOptionalContext;
@@ -1960,7 +1947,16 @@ function emitWithContext(
 ): void {
   if (!client || !analyticsEnabled) return;
   const capture = prepareSdkCapture(queued, context);
-  if (capture) client.capture(capture);
+  if (!capture) return;
+  if (
+    capture.event === 'desktop_main_error_captured' &&
+    capture.properties?.feature_area === 'reliability' &&
+    capture.properties?.fatal === true
+  ) {
+    void client.captureImmediate(capture);
+  } else {
+    client.capture(capture);
+  }
 }
 
 async function boundedShutdown(posthog: PostHog): Promise<void> {

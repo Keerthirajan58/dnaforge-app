@@ -1,17 +1,18 @@
 import { structureCoordinateScores } from '../page/public/embeds/structure3d/structureScoreState';
-import { useCanvasStore } from '../canvas/public/store';
-import type { TabLoadStatus } from '../canvas/public/types';
-import { presentDocument } from '../canvas/public/present-document';
+import { useCanvasStore } from '../canvas/store';
+import type { TabLoadStatus } from '../canvas/types';
+import { presentDocument } from '../canvas/present-document';
 import {
   cancelledDocumentOpen,
   presentedTabId,
   type DocumentOpenResult,
   type OpenStrategy,
-} from '../canvas/public/document-presentation';
-import { useOversizedDialogStore } from '../sequence/public/oversized-dialog-store';
+} from '../canvas/document-presentation';
+import { useOversizedDialogStore } from '../sequence/oversized-dialog-store';
 import { platform } from '../../platform';
 import {
   findWorkspaceRootForPath,
+  getCatalogWorkspaceRootForFilePath,
   inferCatalogFileKind,
   registerWorkspaceFile,
 } from '../../db/workspace-catalog';
@@ -21,11 +22,11 @@ import { getStructureFileFormat, type StructureFileFormat } from '../../utils/fi
 import type {
   Structure3dAttrs,
   StructureCoordinateArtifactRef,
-} from '../page/public/embeds/structure3d/types';
+} from '../page/embeds/structure3d/types';
 import {
   createCoordinateOnlyStructureViewIdentity,
   createUnavailableCoordinateViewId,
-} from '../structure-drawer/public/utils/structure-view-identity';
+} from '../structure-drawer/utils/structure-view-identity';
 import {
   clearStructureFileSnapshotsForTests,
   registerStructureFileSnapshot,
@@ -452,7 +453,10 @@ async function openStructureFileOnce(
     activeOptions = getActiveOptions();
     if (!activeOptions) return cancelledDocumentOpen();
     const folders = useWorkspaceStore.getState().folders;
-    const workspaceRoot = findWorkspaceRootForPath(folders, filePath);
+    const workspaceRoot =
+      (await getCatalogWorkspaceRootForFilePath(filePath)) ??
+      findWorkspaceRootForPath(folders, filePath);
+    if (!getActiveOptions()) return cancelledDocumentOpen();
     const fileKind = inferCatalogFileKind(filePath);
     const catalogEntity = await registerWorkspaceFile({
       path: filePath,

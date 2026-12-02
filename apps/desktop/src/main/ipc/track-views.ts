@@ -1,9 +1,12 @@
+import { createNativeContactSources } from './contact-sources';
+import { createNativeComparisonSources } from './comparison-sources';
 import { trackViewCommandResultSchema } from '../../shared/track-view-commands';
 import { app } from 'electron';
 import { join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
-import { mainIpc, handleGroup } from '../../shared/ipc-contract';
+import { handleGroup } from '../../shared/ipc-contract';
 import { trackViewCommandsContract } from '../../shared/ipc/track-view-commands.contract';
+import { trackViewsContract } from '../../shared/ipc/track-views.contract';
 import { resolveExplicitProjectRoot } from '../../shared/project-root-selection';
 import { TrackViewCommands } from '../track-view-commands';
 import { admitTrackViewSource } from '../track-view-source-admission';
@@ -15,7 +18,11 @@ import type { SaveTrackViewRequest } from '../../shared/track-view';
 import { TrackViewLibrary } from '../track-view-library';
 
 export function registerTrackViewIpcHandlers(): void {
-  const library = new TrackViewLibrary(join(app.getPath('userData'), 'Track views'));
+  const library = new TrackViewLibrary(join(app.getPath('userData'), 'Track views'), {
+    db: getDb,
+    comparisons: createNativeComparisonSources(),
+    contacts: createNativeContactSources(),
+  });
   const commands = new TrackViewCommands({
     library,
     resolveProject: async (project) => {
@@ -55,14 +62,14 @@ export function registerTrackViewIpcHandlers(): void {
   handleGroup(trackViewCommandsContract, {
     run: async (_event, request) => trackViewCommandResultSchema.parse(await commands.run(request)),
   });
-  mainIpc.handle('trackViews:locations', async () => {
-    const defaultDirectory = join(app.getPath('userData'), 'Track views');
-    await mkdir(defaultDirectory, { recursive: true });
-    return { defaultDirectory, homeDirectory: app.getPath('home') };
+  handleGroup(trackViewsContract, {
+    locations: async () => {
+      const defaultDirectory = join(app.getPath('userData'), 'Track views');
+      await mkdir(defaultDirectory, { recursive: true });
+      return { defaultDirectory, homeDirectory: app.getPath('home') };
+    },
+    list: () => library.list(),
+    read: (_event, id: string) => library.read(id),
+    save: (_event, request: SaveTrackViewRequest) => library.save(request),
   });
-  mainIpc.handle('trackViews:list', () => library.list());
-  mainIpc.handle('trackViews:read', (_event, id: string) => library.read(id));
-  mainIpc.handle('trackViews:save', (_event, request: SaveTrackViewRequest) =>
-    library.save(request)
-  );
 }

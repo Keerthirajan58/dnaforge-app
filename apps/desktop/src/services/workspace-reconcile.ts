@@ -1,3 +1,4 @@
+import { SOURCE_DOCUMENT_MARKER_PATH } from '../shared/source-document-package';
 import { platform } from '../platform';
 import { isDeveloperImportSourcePath } from '../shared/developer-import-sources';
 import { isTextSequenceFileKind } from '../shared/catalog-file-kind';
@@ -36,13 +37,15 @@ import {
 import type {
   WorkspaceArtifactDiscoveryResult,
   WorkspaceCatalogCandidate,
+  WorkspaceEntityMigrationResult,
 } from '../shared/workspace-git-types';
 import { reconcileNativeScientificPackage } from './native-scientific-package-reconcile';
 import { withRendererWorkspaceMutation } from './workspace-mutation-transaction';
 import { reconcileSequencePackageCatalogEntity } from './sequence-package-catalog-reconcile';
 import { getTabTypeForFile } from '../utils/fileTypes';
-import type { ManagedSequenceDocumentRef } from '../shared/managed-sequence-document';
+import type { ManagedSequenceDocumentRef } from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 import { reconcileAcceptedScientificProjections } from './reconcile-scientific-projections';
+import { reportEntityMigrationIssues } from './workspace-reconcile-report';
 
 export type WorkspaceCatalogSource = 'head' | 'working-tree';
 
@@ -160,6 +163,7 @@ async function reconcileWorkspaceRootWithinMutation(
     };
   }
   let result: WorkspaceReconcileResult;
+  let fileMigration: WorkspaceEntityMigrationResult | undefined;
   if (managedRepo && options.catalogSource !== 'working-tree') {
     result = await indexWorkspaceHeadIntoCatalog(
       rootPath,
@@ -184,6 +188,27 @@ async function reconcileWorkspaceRootWithinMutation(
     );
     result.entityArtifactDiscoveryComplete = true;
   } else {
+    const migrate = platform().workspace.migrateLegacyProjectFiles;
+    if (options.healManagedHead !== false && !nativeManifestError && migrate) {
+      try {
+        fileMigration = await migrate({
+          repoPath: rootPath,
+          mutationToken: options.mutationToken,
+        });
+      } catch (error) {
+        fileMigration = {
+          healedFileCount: 0,
+          migrationIssues: [
+            {
+              path: rootPath,
+              kind: 'failed',
+              reason: error instanceof Error ? error.message : String(error),
+            },
+          ],
+        };
+      }
+      signal?.throwIfAborted();
+    }
     const knownFiles = await getCatalogFilesUnderPath(rootPath);
     signal?.throwIfAborted();
     const discoverArtifacts = platform().workspace.discoverArtifacts;
@@ -244,6 +269,15 @@ async function reconcileWorkspaceRootWithinMutation(
       }
     }
   }
+  if (fileMigration) {
+    result.healedFileCount = (result.healedFileCount ?? 0) + fileMigration.healedFileCount;
+    result.migrationIssues = [...(result.migrationIssues ?? []), ...fileMigration.migrationIssues];
+    result.errors.push(
+      ...fileMigration.migrationIssues
+        .filter((issue) => issue.kind === 'failed')
+        .map((issue) => ({ path: issue.path, message: issue.reason }))
+    );
+  }
   if (nativeManifestError) result.errors.unshift(nativeManifestError);
   if (nativeManifest.present) {
     try {
@@ -278,6 +312,7 @@ async function reconcileWorkspaceRootWithinMutation(
   result.primerArtifactsReconciled = primerResult.reconciled;
   result.primerArtifactErrors = primerResult.errors;
   result.errors.push(...primerResult.errors);
+  reportEntityMigrationIssues(rootPath, result);
   if (options.strict && result.errors.length > 0) {
     throw new Error(
       `Workspace reconciliation failed for ${result.errors.length} item(s): ${result.errors
@@ -328,6 +363,7 @@ function isHidden(name: string): boolean {
 }
 
 function entityTypeForKind(fileKind: string, path: string): CatalogEntityType | null {
+  if (fileKind === 'dnaforge-table') return 'file';
   if (fileKind === 'fasta' && getTabTypeForFile(path) === 'protein') return 'protein';
   if (['genbank', 'fasta', 'fastq'].includes(fileKind)) return 'sequence';
   if (fileKind === 'alignment') return 'alignment';
@@ -569,6 +605,11 @@ async function reconcileWorkspaceRootByFsWalk(
   }): Promise<void> {
     const { entry, entryPath, dirPath, depth, sequencePackageRoot, scanDirectory } = args;
     if (EXCLUDED_DIRS.has(entry.name)) return;
+    if (
+      entry.name === 'original' &&
+      (await platform().fs.exists(dirPath + '/' + SOURCE_DOCUMENT_MARKER_PATH))
+    )
+      return;
     const metaPath = `${entryPath}/${NOTEBOOK_PACKAGE_MARKER_DIR}/${NOTEBOOK_PACKAGE_META_NAME}`;
     let isNotebookPackage = false;
     try {
@@ -638,22 +679,25 @@ async function reconcileWorkspaceRootByFsWalk(
       seen.add(entryPath);
       const fs = platform().fs;
       try {
-        await loadSequencePackageDocument(entryPath, {
-          exists: fs.exists,
-          readTextFile: fs.readTextFile,
-          writeTextFile: fs.writeTextFile,
-          writeWorkspaceTextFileAtomic: fs.writeWorkspaceTextFileAtomic,
-          mkdir: fs.mkdir,
-          move: fs.move,
-          readFile: fs.readFile,
-          rename: fs.rename,
-        });
-      } catch (err) {
-        console.warn(
-          '[reconcile] could not migrate sequence package',
+        await loadSequencePackageDocument(
           entryPath,
-          err instanceof Error ? err.message : err
+          {
+            exists: fs.exists,
+            readTextFile: fs.readTextFile,
+            writeTextFile: fs.writeTextFile,
+            writeWorkspaceTextFileAtomic: fs.writeWorkspaceTextFileAtomic,
+            mkdir: fs.mkdir,
+            move: fs.move,
+            readFile: fs.readFile,
+            rename: fs.rename,
+          },
+          rootPath
         );
+      } catch (err) {
+        result.errors.push({
+          path: sequencePackageMetaPath,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
       try {
         await reconcileSequencePackageCatalogEntity({

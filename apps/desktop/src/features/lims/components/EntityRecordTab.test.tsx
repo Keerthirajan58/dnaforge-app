@@ -1,9 +1,10 @@
+import { emptyWorkTaskQuery } from '../../../test/fixtures/work-tasks';
 import { userMessage } from '@waypoint/user-messages';
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Tab } from '../../canvas/public/types';
+import type { Tab } from '../../canvas/types';
 
 const mocks = vi.hoisted(() => ({
   sessions: new Map<
@@ -27,6 +28,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('../../../platform', () => ({
   platform: () => ({
+    workTasks: { query: emptyWorkTaskQuery },
     lims: { queryRegistrySummaries: mocks.queryTargets, getEntityHistory: async () => [] },
     cloudSync: {
       getOrganizationRegistryRecordSyncStatus: mocks.syncStatus,
@@ -84,11 +86,11 @@ vi.mock('../../entity-details/editing-sessions', () => ({
   peekEntityDetailsSession: (id: string) => mocks.sessions.get(id),
   findUnsettledEntityDetailsSession: () => undefined,
 }));
-vi.mock('../public/use-actionable-pending-refs', () => ({
+vi.mock('../use-actionable-pending-refs', () => ({
   useActionablePendingRefs: () => ({ refs: [], reload: async () => {} }),
 }));
 vi.mock('../../../services/lims-entity-mutations', () => ({ updateLimsEntity: mocks.update }));
-vi.mock('../../canvas/public/store', () => ({
+vi.mock('../../canvas/store', () => ({
   useCanvasStore: Object.assign(
     (
       selector: (state: {
@@ -110,7 +112,7 @@ vi.mock('../../../lib/readable-content-telemetry', () => ({
   commitReadableContent: vi.fn(),
   failReadableContent: vi.fn(),
 }));
-vi.mock('../../../shared/unsaved-draft-recovery', () => ({
+vi.mock('../../../lib/unsaved-draft-recovery', () => ({
   fingerprintText: (value: string) => value,
   useUnsavedDraftRecovery: vi.fn(),
 }));
@@ -277,6 +279,17 @@ beforeEach(() => {
 });
 
 describe('saved record explicit Save', () => {
+  it('restores the actual entity kind on an existing record tab from its loaded owner', async () => {
+    const loaded = fixture();
+    loaded.artifact.kind = 'protein';
+    mocks.load.mockResolvedValue(loaded);
+    render(<Harness />);
+    await waitFor(() =>
+      expect(mocks.updateTab).toHaveBeenCalledWith('main', 'tab-record', { entityKind: 'protein' })
+    );
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
   it('preserves an entity search across an unchanged index refresh and blocks editing during explicit discard and reload', async () => {
     const initial = fixture();
     initial.artifact.schemaSnapshot.fields.push({
@@ -337,7 +350,7 @@ describe('saved record explicit Save', () => {
     const choose = await screen.findByRole('button', { name: 'Choose Parent entity' });
     await waitFor(() => expect(choose).toBeEnabled());
     fireEvent.click(choose);
-    fireEvent.click(await screen.findByRole('button', { name: /Parent strain/ }));
+    fireEvent.click(await screen.findByRole('option', { name: /Parent strain/ }));
     await waitFor(() => expect(saveControl()).toBeEnabled());
     expect(mocks.update).not.toHaveBeenCalled();
     const saved = fixture();

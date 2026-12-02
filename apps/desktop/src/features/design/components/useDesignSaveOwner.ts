@@ -1,16 +1,17 @@
+import { emitDesktopEvent } from '../../../shared/desktop-event-bus';
 import { reportSaveFailure } from '../../../lib/report-save-failure';
-import { useDocumentLifecycle } from '../../../shared/use-document-lifecycle';
+import { useDocumentLifecycle } from '../../../hooks/use-document-lifecycle';
 import { userMessage } from '@waypoint/user-messages';
 import { useCallback, useEffect, useRef } from 'react';
 import { useCommandScope } from '../../../commands/useCommandScope';
 import { COMMAND_SCOPES } from '../../../commands/types';
 import { useToastStore } from '../../../stores/toast-store';
-import { useCanvasStore } from '../../canvas/public/store';
-import type { Tab } from '../../canvas/public/types';
+import { useCanvasStore } from '../../canvas/store';
+import type { Tab } from '../../canvas/types';
 import {
   isEphemeralArtifactDraft,
   saveTargetForTab,
-} from '../../canvas/public/artifact-document-lifecycle';
+} from '../../canvas/artifact-document-lifecycle';
 import {
   discardDesignArtifactChanges,
   drainDesignArtifactMirrors,
@@ -74,7 +75,7 @@ export function useDesignSaveOwner({
   }, [designId]);
 
   const design = useDesignStore((state) => state.designs[designId]);
-  const recovery = useDesignRecoveryStore((state) => state.records[designId]);
+  useDesignRecoveryStore((state) => state.records[designId]);
   const commitDraftDesign = useDesignStore((state) => state.commitDraftDesign);
   const updateTab = useCanvasStore((state) => state.updateTab);
   const draftContext =
@@ -107,6 +108,8 @@ export function useDesignSaveOwner({
       ? {
           target: { kind: 'tab', tabId: tab.id },
           tabId: tab.id,
+          readRevision: () =>
+            designContentIdentity(useDesignStore.getState().designs[designId] ?? null),
           isDirty: () => {
             const current = useDesignStore.getState().designs[designId];
             const baseline = draftBaselineRef.current;
@@ -117,7 +120,6 @@ export function useDesignSaveOwner({
             );
           },
           save: async () => {
-            let success = false;
             try {
               const state = useDesignStore.getState();
               const current = state.designs[designId];
@@ -133,6 +135,7 @@ export function useDesignSaveOwner({
                   : [];
               });
               const drafts = [current, ...siblingDrafts];
+              const captured = drafts.map((draft) => designContentIdentity(draft));
               let activeArtifactPath = '';
               for (const draft of drafts) {
                 const artifactPath = await ensureDesignArtifact({
@@ -148,21 +151,30 @@ export function useDesignSaveOwner({
                 });
                 if (draft.id === designId) activeArtifactPath = artifactPath;
               }
+              const latest = useDesignStore.getState();
+              const activeTab = useCanvasStore
+                .getState()
+                .panels[panelId]?.tabs.find((item) => item.id === tab.id);
+              if (
+                activeTab?.entityId !== designId ||
+                !drafts.every(
+                  (draft, index) =>
+                    latest.draftDesignIds?.[draft.id] &&
+                    designContentIdentity(latest.designs[draft.id] ?? null) === captured[index]
+                )
+              )
+                return false;
               for (const draft of drafts) commitDraftDesign(draft.id);
               updateTab(panelId, tab.id, { artifactDocument: undefined });
-              window.dispatchEvent(
-                new CustomEvent('waypoint:workspace-files-changed', {
-                  detail: {
+              emitDesktopEvent("waypoint:workspace-files-changed", {
                     workspaceRoot: draftContext.workspaceRoot,
                     revealPath: activeArtifactPath,
-                  },
-                })
-              );
-              success = true;
+                  });
+              return { publishedRevision: captured[0] };
             } catch (error) {
               console.warn('[DesignTab] Failed to save draft assembly:', error);
+              return false;
             }
-            return success;
           },
           discard: () => {
             const state = useDesignStore.getState();
@@ -180,12 +192,17 @@ export function useDesignSaveOwner({
             target: saveTargetForTab(ownedTab),
             discard: () => discardDesignArtifactChanges(designId),
             tabId: ownedTab.id,
-            isDirty: () =>
-              Boolean(
-                design &&
+            readRevision: () =>
+              designContentIdentity(useDesignStore.getState().designs[designId] ?? null),
+            isDirty: () => {
+              const current = useDesignStore.getState().designs[designId];
+              const recovery = useDesignRecoveryStore.getState().records[designId];
+              return Boolean(
+                current &&
                 recovery &&
-                (recovery.pending || recovery.revision !== designContentIdentity(design))
-              ),
+                (recovery.pending || recovery.revision !== designContentIdentity(current))
+              );
+            },
             save: async () => {
               const ownsTarget = () => {
                 const current = panelId

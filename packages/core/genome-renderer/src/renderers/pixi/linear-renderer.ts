@@ -1,4 +1,29 @@
-import { cdsZoomBandCenterOffset } from '@waypoint/platform';
+import {
+  comparisonPlot,
+  hitTestComparison,
+  panComparisonCamera,
+  resolveComparisonCamera,
+  zoomComparisonCamera,
+  type ComparisonCamera,
+  type ComparisonHit,
+} from '../../comparison-projection';
+import { ComparisonProjectionPainter } from './comparison-projection-painter';
+import {
+  PixiSequenceReadTrackRenderer,
+  type SequenceReadPaintReceipt,
+  type SequenceReadTrackData,
+} from './linear-tracks/sequence-read-track-renderer';
+import { cdsZoomBandCenterOffset, dataColor } from '@waypoint/platform';
+import {
+  contactCellRect,
+  contactPlotRect,
+  hitTestContactCell,
+  panContactCamera,
+  resolveContactCamera,
+  zoomContactCamera,
+  type ContactCamera,
+  type ContactHit,
+} from '../../contact-projection';
 import { Application, Graphics, Container, Rectangle, Text, TextStyle } from 'pixi.js';
 import { compareProjectedCodons } from '../../biology/codon-mutations';
 import { TRACK_STACK_ABOVE_ZONE_PAD_PX } from '../../track-stack-layout-contract';
@@ -27,6 +52,7 @@ import { createBaseReader } from './shared/base-reader';
 import type { CutSite } from '../../biology/restriction-sites';
 import {
   KeyedTextPool,
+  TextPool,
   formatRulerLabel,
   computeTickStep,
   LABEL_FONT_FAMILY,
@@ -89,6 +115,7 @@ import {
   type BpRange,
   type PixiLinearTrackRenderer,
   type TrackCoverageDepthSnapshot,
+  type TrackReadPresentationSnapshot,
   type TrackHoverArgs,
   type TrackHitResult,
 } from './linear-tracks';
@@ -561,6 +588,7 @@ interface UnifiedLayoutCache {
   readonly orfReverseLanes: number;
   readonly aboveZoneHeight: number;
   readonly belowZoneHeight: number;
+  readonly annotationTopReservePx: number;
   readonly trackScrollTop: number | null;
   readonly trackStackEndReservePx: number | undefined;
   readonly layout: UnifiedLayout;
@@ -587,6 +615,7 @@ function unifiedLayoutCacheMatches(
     orfReverseLanes: number;
     aboveZoneHeight: number;
     belowZoneHeight: number;
+    annotationTopReservePx: number;
     requestedTrackScrollTop: number | null;
     trackStackEndReservePx: number | undefined;
     overlayRegistry: OverlayRegistry;
@@ -614,6 +643,7 @@ function unifiedLayoutCacheMatches(
     cached.orfReverseLanes === input.orfReverseLanes &&
     cached.aboveZoneHeight === input.aboveZoneHeight &&
     cached.belowZoneHeight === input.belowZoneHeight &&
+    cached.annotationTopReservePx === input.annotationTopReservePx &&
     Object.is(cached.trackScrollTop, input.requestedTrackScrollTop) &&
     Object.is(cached.trackStackEndReservePx, input.trackStackEndReservePx) &&
     input.overlayRegistry.layoutCacheKeysMatch(
@@ -654,6 +684,12 @@ export class PixiLinearRenderer {
   protected getState!: () => RenderState;
 
   private scrollingLayer = new Container();
+  private comparisonPainter = new ComparisonProjectionPainter();
+  private contactLayer = new Container();
+  private contactGraphics = new Graphics();
+  private contactTextPool!: TextPool;
+  private contactPaintedCells = 0;
+  private contactThemeMode: WebGLThemeMode | null = null;
   private scrollingMask = new Graphics();
   private scrollingBounds = new Rectangle();
   private rulerLayer = new Container();
@@ -766,6 +802,7 @@ export class PixiLinearRenderer {
   >();
   private pileupGlobalGuideColumns: ReadonlyArray<PileupAlternateColumn> = [];
   private laneContractRevision = 0;
+  private readonly laneContractRevisionListeners = new Set<() => void>();
   private chromosome: Chromosome | null = null;
 
   private assembly: Assembly | null = null;
@@ -865,6 +902,29 @@ export class PixiLinearRenderer {
     const renderer = this.trackRenderers.get(track.type);
     if (!container || !renderer?.getCoverageDepthSnapshot) return null;
     return renderer.getCoverageDepthSnapshot(container);
+  }
+
+  getReadPresentationSnapshot(trackId: string): TrackReadPresentationSnapshot | null {
+    const track = this.trackInstancesById.get(trackId);
+    if (!track) return null;
+    const container = this.trackContainers.get(track.id);
+    const renderer = this.trackRenderers.get(track.type);
+    if (!container || !renderer?.getReadPresentationSnapshot) return null;
+    return renderer.getReadPresentationSnapshot(container);
+  }
+
+  getSequenceReadPaintReceipt(
+    trackId: string,
+    expectedData: SequenceReadTrackData
+  ): SequenceReadPaintReceipt | null {
+    const track = this.trackInstancesById.get(trackId);
+    if (!track?.visible || this.trackDataStore.get(trackId) !== expectedData) return null;
+    const container = this.trackContainers.get(trackId);
+    const renderer = this.trackRenderers.get(track.type);
+    if (!container || container.destroyed || !(renderer instanceof PixiSequenceReadTrackRenderer)) {
+      return null;
+    }
+    return renderer.getPaintReceipt(container, expectedData);
   }
 
   getColdGestureSnapshot(trackId: string): PixiLinearRendererColdGestureSnapshot {
@@ -1203,20 +1263,27 @@ export class PixiLinearRenderer {
   }
 
   setTrackInstances(tracks: ReadonlyArray<Track>): void {
-    const newIds = new Set(tracks.map((t) => t.id));
+    const nextTracksById = new Map(tracks.map((track) => [track.id, track]));
     for (const [id, container] of Array.from(this.trackContainers.entries())) {
-      if (newIds.has(id)) continue;
-      this.unmountTrackContainer(id, container);
+      const nextTrack = nextTracksById.get(id);
+      if (!nextTrack) {
+        this.unmountTrackContainer(id, container, { preserveData: false });
+      } else if (!nextTrack.visible) {
+        this.unmountTrackContainer(id, container, { preserveData: true });
+      }
     }
     this.trackInstances = tracks;
-    this.trackInstancesById = new Map(tracks.map((track) => [track.id, track]));
-    if (this.trackPresentationDrag && !newIds.has(this.trackPresentationDrag.trackId)) {
+    this.trackInstancesById = nextTracksById;
+    if (
+      this.trackPresentationDrag &&
+      !nextTracksById.get(this.trackPresentationDrag.trackId)?.visible
+    ) {
       this.trackPresentationDrag = null;
     }
     this.trackLayoutRevision += 1;
     this.registeredTrackZoneLayout = null;
     this.rebuildPileupGlobalGuideColumns();
-    this.laneContractRevision += 1;
+    this.bumpLaneContractRevision();
   }
 
   setTrackPresentationOrder(orderedDataTrackIds: ReadonlyArray<string>): boolean {
@@ -1244,7 +1311,7 @@ export class PixiLinearRenderer {
     this.trackInstancesById = new Map(this.trackInstances.map((track) => [track.id, track]));
     this.trackLayoutRevision += 1;
     this.registeredTrackZoneLayout = null;
-    this.laneContractRevision += 1;
+    this.bumpLaneContractRevision();
     return true;
   }
 
@@ -1281,7 +1348,7 @@ export class PixiLinearRenderer {
     const next = { ...current, color };
     this.trackInstances = this.trackInstances.map((track) => (track.id === trackId ? next : track));
     this.trackInstancesById.set(trackId, next);
-    this.laneContractRevision += 1;
+    this.bumpLaneContractRevision();
     return true;
   }
 
@@ -1289,7 +1356,7 @@ export class PixiLinearRenderer {
     this.trackDataStore.set(trackId, data);
     this.reconcilePileupAlternateColumns(trackId, data);
     this.invalidateMeasuredTrackLayout(trackId);
-    this.laneContractRevision += 1;
+    this.bumpLaneContractRevision();
   }
 
   updateTrackData<TData>(trackId: string, update: (current: TData) => TData): boolean {
@@ -1300,8 +1367,22 @@ export class PixiLinearRenderer {
     this.trackDataStore.set(trackId, next);
     this.reconcilePileupAlternateColumns(trackId, next);
     this.invalidateMeasuredTrackLayout(trackId);
-    this.laneContractRevision += 1;
+    this.bumpLaneContractRevision();
     return true;
+  }
+
+  private bumpLaneContractRevision(): void {
+    this.laneContractRevision += 1;
+    for (const listener of Array.from(this.laneContractRevisionListeners)) {
+      listener();
+    }
+  }
+
+  subscribeLaneContractRevision(listener: () => void): () => void {
+    this.laneContractRevisionListeners.add(listener);
+    return () => {
+      this.laneContractRevisionListeners.delete(listener);
+    };
   }
 
   private invalidateMeasuredTrackLayout(trackId: string): void {
@@ -1342,6 +1423,15 @@ export class PixiLinearRenderer {
   async init(app: Application, genome: Genome, getState: () => RenderState): Promise<void> {
     this.app = app;
     this.getState = getState;
+    this.contactLayer.visible = false;
+    this.contactLayer.eventMode = 'none';
+    this.contactLayer.addChild(this.contactGraphics);
+    this.contactTextPool = new TextPool(
+      this.contactLayer,
+      new TextStyle({ fontSize: RULER_FONT_SIZE, fill: RULER_COLOR, fontFamily: LABEL_FONT_FAMILY })
+    );
+    this.app.stage.addChild(this.contactLayer);
+    this.app.stage.addChild(this.comparisonPainter.container);
     this.scrollingLayer.mask = this.scrollingMask;
     this.scrollingLayer.hitArea = this.scrollingBounds;
     this.scrollingMask.eventMode = 'none';
@@ -1480,6 +1570,7 @@ export class PixiLinearRenderer {
   }
 
   getMinZoom(state: RenderState): number {
+    if (state.contactProjection || state.comparisonProjection) return 1;
     const pixelsPerBp = state.sequencePresentation?.minSequencePixelsPerBp;
     if (
       !this.genome ||
@@ -1493,6 +1584,12 @@ export class PixiLinearRenderer {
   }
 
   getMaxZoom(state: RenderState): number {
+    if (state.comparisonProjection) return state.comparisonProjection.layout.columnLength;
+    if (state.contactProjection)
+      return Math.min(
+        state.contactProjection.xReference.length,
+        state.contactProjection.yReference.length
+      );
     const hasAnySequence =
       !!this.genome?.sequence || !!this.genome?.sequenceWindow || this.genome?.sequenceAvailable;
     if (!this.genome || !hasAnySequence) return Number.POSITIVE_INFINITY;
@@ -1558,6 +1655,20 @@ export class PixiLinearRenderer {
 
   render(state: RenderState): boolean {
     if (!this.genome) return false;
+    if (state.comparisonProjection) {
+      this.contactLayer.visible = false;
+      this.scrollingLayer.visible = false;
+      this.app.stage.scale.set(1);
+      this.app.stage.position.set(0, 0);
+      state.comparisonCamera = this.getComparisonCamera(state)!;
+      this.comparisonPainter.paint(state.comparisonProjection, state.comparisonCamera, state);
+      this.recordRendererCompletedFrame();
+      return false;
+    }
+    this.comparisonPainter.container.visible = false;
+    if (state.contactProjection) return this.renderContactProjection(state);
+    this.contactLayer.visible = false;
+    this.scrollingLayer.visible = true;
 
     this.annotationOverlay.reconcileAnnotationLaneEnvelopeForFrame();
     this.syncAnnotationLaneEnvelopeFromOverlay();
@@ -1676,6 +1787,12 @@ export class PixiLinearRenderer {
 
     const registeredTrackZoneLayout = this.getRegisteredTrackZoneLayout(state.height);
     const { aboveZoneHeight, belowZoneHeight } = registeredTrackZoneLayout;
+    const annotationTopReservePx =
+      this.annotationOverlay instanceof SequenceAnnotationOverlay &&
+      this.annotationOverlay.enabled &&
+      (aboveZoneHeight > 0 || belowZoneHeight > 0 || this.trackStackEndReservePx !== undefined)
+        ? this.annotationOverlay.floatingLabelTopReservePx()
+        : 0;
     this.updateScrollingBounds(width, height, aboveZoneHeight);
 
     const pixelsPerBp = 1 / bpPerPixel;
@@ -1715,6 +1832,7 @@ export class PixiLinearRenderer {
       orfReverseLanes,
       aboveZoneHeight,
       belowZoneHeight,
+      annotationTopReservePx,
       requestedTrackScrollTop: this.requestedTrackScrollTop,
       trackStackEndReservePx: this.trackStackEndReservePx,
       overlayRegistry: this.overlayRegistry,
@@ -1743,6 +1861,7 @@ export class PixiLinearRenderer {
         orfForwardLanes,
         orfReverseLanes,
         topOffsetMin: aboveZoneHeight,
+        annotationTopReservePx,
         bottomReserve: belowZoneHeight,
         trackScrollTop: this.requestedTrackScrollTop ?? undefined,
         trackStackEndReservePx: this.trackStackEndReservePx,
@@ -1774,6 +1893,7 @@ export class PixiLinearRenderer {
             orfReverseLanes,
             aboveZoneHeight,
             belowZoneHeight,
+            annotationTopReservePx,
             trackScrollTop: this.requestedTrackScrollTop === null ? null : layout.trackScrollTop,
             trackStackEndReservePx: this.trackStackEndReservePx,
             layout,
@@ -1881,6 +2001,227 @@ export class PixiLinearRenderer {
     });
     this.recordRendererCompletedFrame();
     return registeredTrackPaintPending || sequenceRender.preparationPending;
+  }
+
+  getComparisonCamera(state: RenderState = this.getState()): ComparisonCamera | null {
+    return state.comparisonProjection
+      ? resolveComparisonCamera(state.comparisonProjection, state.comparisonCamera)
+      : null;
+  }
+
+  setComparisonCamera(
+    camera: ComparisonCamera,
+    state: RenderState = this.getState()
+  ): ComparisonCamera | null {
+    if (!state.comparisonProjection) return null;
+    state.comparisonCamera = resolveComparisonCamera(state.comparisonProjection, camera);
+    return { ...state.comparisonCamera };
+  }
+
+  panComparison(deltaPx: number, state: RenderState): ComparisonCamera | null {
+    if (!state.comparisonProjection) return null;
+    state.comparisonCamera = panComparisonCamera(
+      state.comparisonProjection,
+      state.comparisonCamera,
+      deltaPx,
+      comparisonPlot(state.width, state.height)
+    );
+    return { ...state.comparisonCamera };
+  }
+
+  zoomComparison(factor: number, x: number, state: RenderState): ComparisonCamera | null {
+    if (!state.comparisonProjection) return null;
+    state.comparisonCamera = zoomComparisonCamera(
+      state.comparisonProjection,
+      state.comparisonCamera,
+      factor,
+      x,
+      comparisonPlot(state.width, state.height)
+    );
+    return { ...state.comparisonCamera };
+  }
+
+  hitTestComparison(x: number, y: number, state: RenderState): ComparisonHit | null {
+    return state.comparisonProjection
+      ? hitTestComparison(
+          state.comparisonProjection,
+          this.getComparisonCamera(state)!,
+          comparisonPlot(state.width, state.height),
+          x,
+          y
+        )
+      : null;
+  }
+
+  getComparisonProjectionDiagnostics(): object | null {
+    return this.comparisonPainter.getDiagnostics();
+  }
+
+  getContactCamera(state: RenderState = this.getState()): ContactCamera | null {
+    const projection = state.contactProjection;
+    return projection ? resolveContactCamera(projection, state.contactCamera) : null;
+  }
+
+  setContactCamera(
+    camera: ContactCamera,
+    state: RenderState = this.getState()
+  ): ContactCamera | null {
+    const projection = state.contactProjection;
+    if (!projection) return null;
+    state.contactCamera = resolveContactCamera(projection, camera);
+    return { ...state.contactCamera };
+  }
+
+  panContact(deltaX: number, deltaY: number, state: RenderState): ContactCamera | null {
+    const projection = state.contactProjection;
+    if (!projection) return null;
+    state.contactCamera = panContactCamera(
+      projection,
+      this.getContactCamera(state)!,
+      deltaX,
+      deltaY,
+      contactPlotRect(state.width, state.height)
+    );
+    return { ...state.contactCamera };
+  }
+
+  zoomContact(factor: number, x: number, y: number, state: RenderState): ContactCamera | null {
+    const projection = state.contactProjection;
+    if (!projection) return null;
+    state.contactCamera = zoomContactCamera(
+      projection,
+      this.getContactCamera(state)!,
+      factor,
+      x,
+      y,
+      contactPlotRect(state.width, state.height)
+    );
+    return { ...state.contactCamera };
+  }
+
+  hitTestContact(x: number, y: number, state: RenderState): ContactHit | null {
+    const projection = state.contactProjection;
+    return projection
+      ? hitTestContactCell(
+          projection,
+          this.getContactCamera(state)!,
+          contactPlotRect(state.width, state.height),
+          x,
+          y
+        )
+      : null;
+  }
+
+  getContactProjectionDiagnostics() {
+    const state = this.getState?.();
+    const projection = state?.contactProjection;
+    if (!projection || !state) return null;
+    return {
+      projectionId: projection.id,
+      xReference: { ...projection.xReference },
+      yReference: { ...projection.yReference },
+      camera: this.getContactCamera(state),
+      plot: contactPlotRect(state.width, state.height),
+      sourceCellCount: projection.cells.length,
+      xBinCount: new Set(projection.cells.map((cell) => `${cell.start}:${cell.end}`)).size,
+      yBinCount: new Set(projection.cells.map((cell) => `${cell.targetStart}:${cell.targetEnd}`))
+        .size,
+      paintedCellCount: this.contactPaintedCells,
+      hoveredContact: state.hoveredContact ? structuredClone(state.hoveredContact) : null,
+      selectedContact: state.selectedContact ? structuredClone(state.selectedContact) : null,
+      visible: this.contactLayer.visible,
+    };
+  }
+
+  private renderContactProjection(state: RenderState): boolean {
+    const projection = state.contactProjection!;
+    const camera = this.getContactCamera(state)!;
+    state.contactCamera = camera;
+    const plot = contactPlotRect(state.width, state.height);
+    const theme = webglThemeForMode(state.themeMode);
+    this.scrollingLayer.visible = false;
+    this.contactLayer.visible = true;
+    this.app.stage.scale.set(1);
+    this.app.stage.position.set(0, 0);
+    const graphics = this.contactGraphics.clear();
+    this.contactTextPool.reset();
+    if (this.contactThemeMode !== theme.mode) {
+      this.contactThemeMode = theme.mode;
+      this.contactTextPool.setStyle(
+        new TextStyle({
+          fontSize: RULER_FONT_SIZE,
+          fill: theme.rulerText,
+          fontFamily: LABEL_FONT_FAMILY,
+        })
+      );
+    }
+    this.contactPaintedCells = 0;
+    for (const cell of projection.cells) {
+      const rect = contactCellRect(cell, camera, plot);
+      if (!rect) continue;
+      const color = dataColor(cell.value, projection.colorScale);
+      graphics
+        .rect(rect.x, rect.y, rect.width, rect.height)
+        .fill(Number.parseInt(color.slice(1), 16));
+      this.contactPaintedCells += 1;
+    }
+    for (const hit of [state.hoveredContact, state.selectedContact]) {
+      if (hit?.projectionId !== projection.id) continue;
+      const cell = projection.cells.find((candidate) => candidate.id === hit.cellId);
+      const rect = cell && contactCellRect(cell, camera, plot);
+      if (!rect) continue;
+      graphics.rect(rect.x, rect.y, rect.width, rect.height).stroke({
+        color: theme.rulerText,
+        width: hit === state.selectedContact ? 2 : 1,
+      });
+    }
+    graphics
+      .rect(plot.x, plot.y, plot.width, plot.height)
+      .stroke({ color: theme.rulerText, width: 1 });
+    const label = (value: string, x: number, y: number, anchorX = 0.5, rotation = 0) => {
+      const text = this.contactTextPool.acquire();
+      text.text = value;
+      text.anchor.set(anchorX, 0.5);
+      text.position.set(x, y);
+      text.rotation = rotation;
+    };
+    const drawTicks = (axis: 'x' | 'y', start: number, end: number, spanPx: number) => {
+      const step = computeTickStep(end - start, spanPx);
+      for (let bp = Math.ceil(start / step) * step; bp <= end; bp += step) {
+        const fraction = (bp - start) / (end - start);
+        if (axis === 'x') {
+          const x = plot.x + fraction * plot.width;
+          graphics
+            .moveTo(x, plot.y + plot.height)
+            .lineTo(x, plot.y + plot.height + 4)
+            .stroke({ color: theme.rulerText, width: 1 });
+          label(formatRulerLabel(bp, step), x, plot.y + plot.height + 15);
+        } else {
+          const y = plot.y + fraction * plot.height;
+          graphics
+            .moveTo(plot.x - 4, y)
+            .lineTo(plot.x, y)
+            .stroke({ color: theme.rulerText, width: 1 });
+          label(formatRulerLabel(bp, step), plot.x - 8, y, 1);
+        }
+      }
+    };
+    drawTicks('x', camera.xStart, camera.xEnd, plot.width);
+    drawTicks('y', camera.yStart, camera.yEnd, plot.height);
+    label(
+      projection.xReference.label ?? projection.xReference.chrom,
+      plot.x + plot.width / 2,
+      state.height - 12
+    );
+    label(
+      projection.yReference.label ?? projection.yReference.chrom,
+      13,
+      plot.y + plot.height / 2,
+      0.5,
+      -Math.PI / 2
+    );
+    this.recordRendererCompletedFrame();
+    return false;
   }
 
   private renderOverlaysForLayout(
@@ -2019,12 +2360,11 @@ export class PixiLinearRenderer {
         : null;
       if (!preparedCoding && !biologicalRange && !referenceFeature) continue;
 
-      const featureEnd =
-        feature.start +
-        (feature.end > feature.start
-          ? feature.end - feature.start
-          : this.genome.length - feature.start + feature.end);
-      if (featureEnd < viewStartBp || feature.start > viewEndBp) continue;
+      const wrapsOrigin = feature.end < feature.start;
+      const inViewport = wrapsOrigin
+        ? viewEndBp >= feature.start || viewStartBp <= feature.end
+        : feature.end >= viewStartBp && feature.start <= viewEndBp;
+      if (!inViewport) continue;
 
       if (!codonCarrierIntersectsViewport(codingRange, viewStartBp, viewEndBp)) continue;
 
@@ -2225,7 +2565,17 @@ export class PixiLinearRenderer {
     ): void => {
       for (let i = 0; i < tracksLayout.length; i++) {
         const entry = tracksLayout[i];
-        if (entry.hidden) continue;
+        if (entry.hidden) {
+          const hiddenContainer = this.trackContainers.get(entry.id);
+          if (hiddenContainer) {
+            hiddenContainer.visible = false;
+            const hiddenTrack = this.trackInstancesById.get(entry.id);
+            if (hiddenTrack) {
+              this.trackRenderers.get(hiddenTrack.type)?.clearHover?.(hiddenContainer);
+            }
+          }
+          continue;
+        }
         const track = this.trackInstancesById.get(entry.id);
         if (!track) continue;
         const renderer = this.trackRenderers.get(track.type);
@@ -2242,6 +2592,7 @@ export class PixiLinearRenderer {
           this.trackContainers.set(track.id, container);
           this.attachTrackPointerHandler(track, container, renderer);
         }
+        container.visible = true;
         const parent = track.zone === 'above-legacy' ? this.app.stage : this.scrollingLayer;
         if (container.parent !== parent) {
           const interactionIndex = parent.children.indexOf(this.interactionLayer);
@@ -2276,6 +2627,7 @@ export class PixiLinearRenderer {
           viewportBpRange,
           viewportWidthPx: state.width,
           viewportHeightPx: state.height,
+          contentClipTopPx: track.zone === 'above-legacy' ? 0 : this.scrollingBounds.y,
           layoutEntry: entry,
           containerTopPx,
           data: this.trackDataStore.get(track.id),
@@ -2952,10 +3304,11 @@ export class PixiLinearRenderer {
   }
 
   screenToBp(screenX: number, _screenY: number, state: RenderState): number {
-    return Math.max(
-      0,
-      Math.min(this.genome.length - 1, this.screenToBoundaryBp(screenX, _screenY, state))
-    );
+    const bpPerPixel = this.genome.length / (state.width * state.zoom);
+    const scrollBp = state.viewOffset * this.genome.length;
+    const xOffset = linearGenomeXOffset(state.width, state.zoom);
+    const bp = scrollBp + (screenX - xOffset) * bpPerPixel;
+    return Math.max(0, Math.min(this.genome.length - 1, Math.floor(bp)));
   }
 
   screenToBoundaryBp(screenX: number, _screenY: number, state: RenderState): number {
@@ -2972,6 +3325,10 @@ export class PixiLinearRenderer {
   }
 
   getViewCenterBp(state: RenderState): number {
+    const comparison = this.getComparisonCamera(state);
+    if (comparison) return (comparison.startColumn + comparison.endColumn) / 2;
+    const contactCamera = this.getContactCamera(state);
+    if (contactCamera) return (contactCamera.xStart + contactCamera.xEnd) / 2;
     const bpPerPixel = this.genome.length / (state.width * state.zoom);
     const scrollBp = state.viewOffset * this.genome.length;
     const xOffset = linearGenomeXOffset(state.width, state.zoom);
@@ -2981,6 +3338,28 @@ export class PixiLinearRenderer {
   }
 
   setViewCenterBp(bp: number, state: RenderState): void {
+    const comparison = this.getComparisonCamera(state);
+    if (comparison && Number.isFinite(bp)) {
+      const span = comparison.endColumn - comparison.startColumn;
+      this.setComparisonCamera(
+        {
+          projectionId: comparison.projectionId,
+          startColumn: bp - span / 2,
+          endColumn: bp + span / 2,
+        },
+        state
+      );
+      return;
+    }
+    const contactCamera = this.getContactCamera(state);
+    if (contactCamera && Number.isFinite(bp)) {
+      const span = contactCamera.xEnd - contactCamera.xStart;
+      this.setContactCamera(
+        { ...contactCamera, xStart: bp - span / 2, xEnd: bp + span / 2 },
+        state
+      );
+      return;
+    }
     if (!this.genome?.length || state.zoom <= 0 || state.width <= 0) return;
     const targetBp = Math.max(0, Math.min(this.genome.length - 1, bp));
     const bpPerPixel = this.genome.length / (state.width * state.zoom);
@@ -3191,6 +3570,10 @@ export class PixiLinearRenderer {
   }
 
   destroy(): void {
+    this.comparisonPainter.destroy();
+    this.contactTextPool?.destroy();
+    this.contactGraphics.destroy();
+    this.contactLayer.destroy();
     let registeredTrackTeardownError: unknown;
     try {
       this.destroyRegisteredTracks();
@@ -3223,6 +3606,7 @@ export class PixiLinearRenderer {
     this.scrollingLayer.mask = null;
     this.scrollingMask.destroy();
     this.scrollingLayer.destroy();
+    this.laneContractRevisionListeners.clear();
     if (registeredTrackTeardownError !== undefined) throw registeredTrackTeardownError;
   }
 
@@ -3254,7 +3638,11 @@ export class PixiLinearRenderer {
     }
   }
 
-  private unmountTrackContainer(id: string, container: Container): void {
+  private unmountTrackContainer(
+    id: string,
+    container: Container,
+    options: { preserveData?: boolean } = {}
+  ): void {
     const track = this.trackInstancesById.get(id);
     const renderer = track ? this.trackRenderers.get(track.type) : null;
     container.parent?.removeChild(container);
@@ -3264,8 +3652,10 @@ export class PixiLinearRenderer {
       if (!container.destroyed) container.destroy({ children: true });
       this.trackContainers.delete(id);
       this.trackMasks.delete(id);
-      this.trackDataStore.delete(id);
-      this.pileupAlternateColumnsByTrack.delete(id);
+      if (!options.preserveData) {
+        this.trackDataStore.delete(id);
+        this.pileupAlternateColumnsByTrack.delete(id);
+      }
     }
   }
 

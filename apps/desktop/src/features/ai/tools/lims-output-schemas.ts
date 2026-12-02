@@ -1,6 +1,7 @@
+import { ENTITY_TYPE_ICON_KINDS } from '@waypoint/scientific-artifacts/shared/entity-types';
 import { jsonObjectSchema, jsonValueSchema } from '../../../shared/json-value';
 import { z } from 'zod';
-import { LIMS_REGISTRATION_STATUSES } from '../../../shared/lims';
+import { LIMS_REGISTRATION_STATUSES } from '@waypoint/scientific-artifacts/shared/lims';
 
 const count = z.number().int().nonnegative();
 const registrationStatus = z.enum(LIMS_REGISTRATION_STATUSES);
@@ -26,6 +27,7 @@ const schemaField = z.object({
   maxValue: z.number().optional(),
   minDate: z.string().optional(),
   maxDate: z.string().optional(),
+  agenda: z.object({ role: z.enum(['milestone', 'deadline', 'observation']), zone: z.string().optional() }).optional(),
   description: z.string().optional(),
   requireResolved: z.boolean().optional(),
   intrinsic: z.enum(['sequence.length', 'sequence.topology', 'sequence.geneticCode']).optional(),
@@ -168,10 +170,12 @@ export const limsOpenTargetOutputSchema = z.discriminatedUnion('kind', [
 const gapStatus = z.enum(['no_hypothesis', 'no_verified', 'unresolved', 'match', 'mismatch']);
 const limsRegistrySummary = z.object({
   id: z.string(),
+  workspaceId: z.number().int().nullable().optional(),
   kind: z.string(),
   schemaSnapshot: limsSchemaSnapshotOutputSchema,
   fieldValues,
   schemaDisplayName: z.string().optional(),
+  schemaIconKind: z.enum(ENTITY_TYPE_ICON_KINDS).optional(),
   eventSeq: z.number().int().nullable().optional(),
   name: z.string(),
   registryId: z.string().nullable(),
@@ -273,6 +277,7 @@ export const limsQueryRegistrySummariesOutputSchema = z.object({
   totalCount: count,
   limit: count,
   offset: count,
+  availableKinds: z.array(z.object({ kind: z.string(), count })).optional(),
   availableOrganisms: z
     .array(
       z.object({

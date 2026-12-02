@@ -3,7 +3,10 @@
 import type { OperationSnapshot } from '@waypoint/api-client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { startAlignmentCoverageOperation } from './alignment-coverage-operation-client';
+import {
+  startAlignmentCoverageOperation,
+  waitForStartedAlignmentCoverageOperation,
+} from './alignment-coverage-operation-client';
 import {
   managedOperations,
   type ManagedOperationRecord,
@@ -16,7 +19,11 @@ vi.mock('@waypoint/api-client', () => ({
 }));
 
 vi.mock('../../services/managed-operations', () => ({
-  managedOperations: { startRegisteredOperation: vi.fn(), getSnapshot: vi.fn() },
+  managedOperations: {
+    startRegisteredOperation: vi.fn(),
+    getSnapshot: vi.fn(),
+    waitForTerminal: vi.fn(),
+  },
 }));
 
 const SNAPSHOT: OperationSnapshot = {
@@ -114,11 +121,13 @@ describe('startAlignmentCoverageOperation', () => {
     records = [];
     submissions = 0;
     vi.mocked(managedOperations.getSnapshot).mockReset().mockImplementation(operationsSnapshot);
+    vi.mocked(managedOperations.waitForTerminal).mockReset();
     vi.mocked(managedOperations.startRegisteredOperation)
       .mockReset()
       .mockImplementation(async (start) => {
         submissions += 1;
         const snapshot = await start({
+          apiClient: { options: (options: RequestInit = {}) => options },
           scopeId: 'workspace-a',
           submissionKey: `submission-${submissions}`,
         });
@@ -134,17 +143,44 @@ describe('startAlignmentCoverageOperation', () => {
       }));
   });
 
+  it('waits for the existing source operation without submitting another job', async () => {
+    const source = inputWithMtime('80');
+    const { signal } = new AbortController();
+    vi.mocked(managedOperations.waitForTerminal).mockResolvedValue({
+      ...SNAPSHOT,
+      state: 'succeeded',
+      result_status: 'available',
+    });
+
+    const submitted = startAlignmentCoverageOperation(source);
+    await expect(waitForStartedAlignmentCoverageOperation(source, signal)).resolves.toBeUndefined();
+    await submitted;
+    expect(managedOperations.waitForTerminal).toHaveBeenCalledWith(SNAPSHOT.id, { signal });
+    expect(managedOperations.startRegisteredOperation).toHaveBeenCalledOnce();
+  });
+
+  it('leaves prepared reads to the cache when there is no matching operation', async () => {
+    await startAlignmentCoverageOperation(inputWithMtime('81'));
+
+    await expect(waitForStartedAlignmentCoverageOperation(inputWithMtime('82'))).resolves.toBeUndefined();
+    expect(managedOperations.waitForTerminal).not.toHaveBeenCalled();
+    expect(managedOperations.startRegisteredOperation).toHaveBeenCalledOnce();
+  });
+
   it('submits the generated typed contract through the shared runtime owner', async () => {
     await expect(startAlignmentCoverageOperation(inputWithMtime('10'))).resolves.toEqual(SNAPSHOT);
 
     expect(managedOperations.startRegisteredOperation).toHaveBeenCalledOnce();
     expect(
       startAlignmentCoveragePreparationOperationOperationsAlignmentCoveragePreparationPost
-    ).toHaveBeenCalledWith({
-      submission_key: 'submission-1',
-      subject: { scope_id: 'workspace-a' },
-      input: inputWithMtime('10'),
-    });
+    ).toHaveBeenCalledWith(
+      {
+        submission_key: 'submission-1',
+        subject: { scope_id: 'workspace-a' },
+        input: inputWithMtime('10'),
+      },
+      {}
+    );
   });
 
   it('rejects a response that is not the admitted coverage kind', async () => {

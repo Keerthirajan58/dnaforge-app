@@ -1,7 +1,7 @@
 import { useCallback, type MutableRefObject } from 'react';
 
-import { useCanvasStore } from '../../canvas/public/store';
-import type { Tab } from '../../canvas/public/types';
+import { useCanvasStore } from '../../canvas/store';
+import type { Tab } from '../../canvas/types';
 import type {
   IndexedGenomePrimerBinding,
   IndexedGenomeTabState,
@@ -77,6 +77,15 @@ export function mergeIndexedGenomePersistState(
       persisted?.assemblySearchReadiness ??
       prev?.assemblySearchReadiness,
     scope: next.scope ?? persisted?.scope ?? prev?.scope,
+    sequenceDataLayers: Object.hasOwn(next, 'sequenceDataLayers')
+      ? next.sequenceDataLayers
+      : (persisted?.sequenceDataLayers ?? prev?.sequenceDataLayers),
+    contactProjection: Object.hasOwn(next, 'contactProjection')
+      ? next.contactProjection
+      : (persisted?.contactProjection ?? prev?.contactProjection),
+    comparisonProjection: Object.hasOwn(next, 'comparisonProjection')
+      ? next.comparisonProjection
+      : (persisted?.comparisonProjection ?? prev?.comparisonProjection),
     bamTracks: next.bamTracks ?? persisted?.bamTracks ?? prev?.bamTracks,
     dataTracks: next.dataTracks ?? persisted?.dataTracks ?? prev?.dataTracks,
     signalReadPileupViews:

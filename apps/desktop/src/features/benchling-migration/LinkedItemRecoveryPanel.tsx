@@ -7,9 +7,10 @@ import type {
   BenchlingMigrationLinkedItemRecoveryLocationKind,
   BenchlingMigrationRunView,
 } from '../../shared/benchling-migration-ipc';
-import type {
-  LinkedItemRecoveryProgress,
-  ValidationLinkedItemRecoveryEvidence,
+import {
+  ACTIVE_LINKED_ITEM_RECOVERY_STATES,
+  type LinkedItemRecoveryProgress,
+  type ValidationLinkedItemRecoveryEvidence,
 } from '../../shared/benchling-migration';
 import { BenchlingExportTutorial } from './BenchlingExportTutorial';
 
@@ -19,13 +20,7 @@ type OpenLocation = (
   sourceId: string
 ) => Promise<unknown> | void;
 
-const ACTIVE_STATES = new Set([
-  'copying',
-  'parsing',
-  'awaiting_conflict_resolution',
-  'reconciling',
-  'validating',
-]);
+const ACTIVE_STATES = ACTIVE_LINKED_ITEM_RECOVERY_STATES;
 const COPY_CONFIRM_RESET_MS = 1500;
 
 export type LinkedItemRecoveryAutomationAdapter = Readonly<{
@@ -401,7 +396,7 @@ function RecoveryFolderCard({
           <button
             type="button"
             onClick={() => void onOpenLocation('folder', folder.sourceId)}
-            className="inline-flex items-center gap-1.5 rounded border border-border bg-bg px-2.5 py-1.5 text-[11px] font-medium text-fg-muted hover:bg-bg-muted hover:text-accent"
+            className="inline-flex items-center gap-1.5 rounded border border-border bg-bg px-2.5 py-1.5 text-[11px] font-medium text-fg-muted wp-interactive hover:text-accent"
           >
             Find correct folder <OpenExternalIcon size={12} />
           </button>

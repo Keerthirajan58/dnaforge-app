@@ -85,7 +85,7 @@ describe('renderer feature registry', () => {
   });
 
   it('lists the remote hosts view, its activity button and its screen category', () => {
-    expect(rendererFeatureViewIds()).toEqual(['remote-hosts', 'terminal']);
+    expect(rendererFeatureViewIds()).toEqual(['remote-hosts']);
     expect(rendererFeatureScreenCategory('remote-hosts')).toBe('settings');
     expect(rendererFeatureActivityButtons()).toEqual([
       expect.objectContaining({

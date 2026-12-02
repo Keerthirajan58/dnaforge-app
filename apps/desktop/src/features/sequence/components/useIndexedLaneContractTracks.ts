@@ -15,6 +15,7 @@ import {
   type Assembly,
   type PixiLinearRenderer,
   type Track,
+  type SupplementalLinearTrack,
 } from '@waypoint/genome-renderer';
 
 import type { ActiveStressDataset } from '../lane-contract-store';
@@ -26,8 +27,11 @@ import type { IndexedGenomeTileNativeMapHandle } from './IndexedGenomeTileNative
 import { useTrackGutterLayoutStore } from './track-gutter-layout-store';
 
 interface UseIndexedLaneContractTracksOptions {
+  supplementalTracks?: readonly SupplementalLinearTrack[];
+  onTrackSelection?: (start: number, end: number) => void;
   webglRef: { readonly current: IndexedGenomeTileNativeMapHandle | null };
   rendererReadyEpoch?: number;
+  isActive?: boolean;
   rendererAssembly: Assembly | null;
   manifestChrom: string;
   manifestChromLength?: number;
@@ -47,6 +51,7 @@ const PILEUP_READ_BODY_SCALE = 1.2;
 const DEFAULT_PILEUP_ROW_PITCH_PX = 3;
 const DEFAULT_PILEUP_MAX_ROWS = 60;
 const MAX_IMPORTED_INTERVAL_LABELS = 96;
+const EMPTY_SUPPLEMENTAL_TRACKS: readonly SupplementalLinearTrack[] = [];
 
 function pileupPresentationGeometry(dataset: ActiveStressDataset): {
   rowPitchPx: number;
@@ -67,8 +72,11 @@ function roundLayoutPx(value: number): number {
 }
 
 export function useIndexedLaneContractTracks({
+  supplementalTracks = EMPTY_SUPPLEMENTAL_TRACKS,
+  onTrackSelection,
   webglRef,
   rendererReadyEpoch = 0,
+  isActive = true,
   rendererAssembly,
   manifestChrom,
   manifestChromLength,
@@ -78,6 +86,8 @@ export function useIndexedLaneContractTracks({
   experimentalHybridStreaming,
   recordEvent,
 }: UseIndexedLaneContractTracksOptions): void {
+  const trackSelectionRef = useRef(onTrackSelection);
+  trackSelectionRef.current = onTrackSelection;
   const pileupStreamingRef = useRef(pileupStreaming);
   pileupStreamingRef.current = pileupStreaming;
   const ucscStreamingRef = useRef(ucscStreaming);
@@ -99,13 +109,17 @@ export function useIndexedLaneContractTracks({
   const mountDatasets = mountDatasetsRef.current;
 
   const cytobandVisible = useTrackGutterLayoutStore((state) => state.cytobandVisible);
+  const currentRenderer = isActive ? (webglRef.current?.getLinearRenderer?.() ?? null) : null;
 
   useLayoutEffect(() => {
+    if (!isActive) return;
     let cancelled = false;
-    let rafId = 0;
     let intervalId: number | null = null;
+    let unsubscribeRevision: (() => void) | null = null;
+    let subscribedRenderer: PixiLinearRenderer | null = null;
     let wiredRenderer: PixiLinearRenderer | null = null;
     let observedLaneContractRevision = -1;
+    let wiringInProgress = false;
     const chromosome =
       chromosomeForChrom(manifestChrom) ??
       (manifestChromLength && manifestChromLength > 0
@@ -141,6 +155,7 @@ export function useIndexedLaneContractTracks({
     const expectedTrackIds = [
       ...(cytobandTrack ? [cytobandTrack.id] : []),
       ...mountableDatasets.map((dataset) => dataset.trackId),
+      ...supplementalTracks.map((binding) => binding.track.id),
     ];
 
     const wire = (renderer: PixiLinearRenderer, reason: string) => {
@@ -165,6 +180,7 @@ export function useIndexedLaneContractTracks({
           webglRef.current?.setViewport({ start: result.startBp, end: result.endBp });
         } else if (result.kind === 'select-bp-range') {
           webglRef.current?.setSelection?.(result.startBp, result.endBp - 1);
+          trackSelectionRef.current?.(result.startBp, result.endBp - 1);
         }
       });
 
@@ -242,7 +258,13 @@ export function useIndexedLaneContractTracks({
         });
       }
 
+      for (const binding of supplementalTracks) {
+        registerTrackIdempotently(renderer, binding.renderer);
+        instances.push({ ...binding.track, assemblyId: manifestChrom });
+      }
       renderer.setTrackInstances(instances);
+      for (const binding of supplementalTracks)
+        renderer.setTrackData(binding.track.id, binding.data);
       syncTrackColors(renderer, liveDatasetsRef.current);
       const previousWiring = lastWiredDatasetsRef.current;
       const previousDatasets =
@@ -327,20 +349,62 @@ export function useIndexedLaneContractTracks({
       });
     };
 
-    const tryWire = () => {
-      if (cancelled) return;
-      const renderer = webglRef.current?.getLinearRenderer?.();
-      if (!renderer) {
-        if (rafId === 0) {
-          rafId = requestAnimationFrame(() => {
-            rafId = 0;
-            tryWire();
+    const clearFallbackPoll = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const detachRevisionSubscription = () => {
+      if (unsubscribeRevision) {
+        unsubscribeRevision();
+        unsubscribeRevision = null;
+      }
+      subscribedRenderer = null;
+    };
+
+    const ensureRendererWatch = (renderer: PixiLinearRenderer) => {
+      const subscribe = (
+        renderer as PixiLinearRenderer & {
+          subscribeLaneContractRevision?: (listener: () => void) => () => void;
+        }
+      ).subscribeLaneContractRevision;
+      if (typeof subscribe === 'function') {
+        clearFallbackPoll();
+        if (subscribedRenderer !== renderer) {
+          detachRevisionSubscription();
+          subscribedRenderer = renderer;
+          unsubscribeRevision = subscribe.call(renderer, () => {
+            if (!wiringInProgress) tryWire();
           });
         }
         return;
       }
+      detachRevisionSubscription();
+      if (intervalId === null && (typeof document === 'undefined' || !document.hidden)) {
+        intervalId = window.setInterval(tryWire, 250);
+      }
+    };
+
+    const tryWire = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        clearFallbackPoll();
+        return;
+      }
+      const renderer = webglRef.current?.getLinearRenderer?.();
+      if (!renderer) {
+        clearFallbackPoll();
+        detachRevisionSubscription();
+        wiredRenderer = null;
+        return;
+      }
       const revision = renderer.getLaneContractRevision();
-      if (renderer === wiredRenderer && revision === observedLaneContractRevision) return;
+      if (renderer === wiredRenderer && revision === observedLaneContractRevision) {
+        ensureRendererWatch(renderer);
+        return;
+      }
       if (
         rendererNeedsWire(
           renderer,
@@ -350,21 +414,42 @@ export function useIndexedLaneContractTracks({
           rendererAssembly
         )
       ) {
-        wire(renderer, renderer !== wiredRenderer ? 'renderer-ready' : 'self-heal');
+        wiringInProgress = true;
+        try {
+          wire(renderer, renderer !== wiredRenderer ? 'renderer-ready' : 'self-heal');
+        } finally {
+          wiringInProgress = false;
+        }
       } else {
         observedLaneContractRevision = revision;
       }
+      ensureRendererWatch(renderer);
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        clearFallbackPoll();
+        return;
+      }
+      tryWire();
     };
 
     tryWire();
-    intervalId = window.setInterval(tryWire, 250);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     return () => {
       cancelled = true;
-      if (rafId) cancelAnimationFrame(rafId);
-      if (intervalId !== null) window.clearInterval(intervalId);
+      clearFallbackPoll();
+      detachRevisionSubscription();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [
+    currentRenderer,
     cytobandVisible,
+    isActive,
     manifestChrom,
     manifestChromLength,
     mountDatasets,
@@ -372,28 +457,17 @@ export function useIndexedLaneContractTracks({
     rendererAssembly,
     rendererReadyEpoch,
     webglRef,
+    supplementalTracks,
   ]);
 
   useEffect(() => {
-    let cancelled = false;
-    let rafId = 0;
-    const apply = () => {
-      if (cancelled) return;
-      const renderer = webglRef.current?.getLinearRenderer?.();
-      if (!renderer) {
-        rafId = requestAnimationFrame(apply);
-        return;
-      }
-      if (syncTrackColors(renderer, activeStressDatasets)) {
-        webglRef.current?.requestRender();
-      }
-    };
-    apply();
-    return () => {
-      cancelled = true;
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [activeStressDatasets, webglRef]);
+    if (!isActive) return;
+    const renderer = webglRef.current?.getLinearRenderer?.();
+    if (!renderer) return;
+    if (syncTrackColors(renderer, activeStressDatasets)) {
+      webglRef.current?.requestRender();
+    }
+  }, [activeStressDatasets, currentRenderer, isActive, rendererReadyEpoch, webglRef]);
 }
 
 function sameTrackDataDataset(left: ActiveStressDataset, right: ActiveStressDataset): boolean {

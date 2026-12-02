@@ -1,3 +1,5 @@
+import { captureCliModelSettings } from './cli-turn-model';
+import { conversationExecution } from './conversation-execution';
 import { buildAgentExecutionInstructions } from './agent-execution-instructions';
 import { readAgentPresentationPreferences } from '../agent-presentation-preferences';
 import { chatInterruptionReason } from './chat-runtime';
@@ -29,9 +31,11 @@ import {
   type WorkspaceFolder,
 } from '../../../stores/workspaceStore';
 import { isHostedBrowserRuntime } from '../../../utils/environment';
-import { useStructure3dStore } from '../../page/public/embeds/structure3d/store';
+import { useStructure3dStore } from '../../page/embeds/structure3d/store';
 import {
   buildAssistantTurnRouteSnapshot,
+  getAssistantRouteReadiness,
+  getAssistantRouteReadinessLabel,
   type AssistantRouteSelection,
   type AssistantTurnRouteSnapshot,
 } from '../assistant-routes';
@@ -40,7 +44,7 @@ import {
   type AssistantSendRouteResolution,
 } from '../assistant-send-route';
 import { announceAssistantRouteFallback } from './assistant-route-fallback-notice';
-import { useAISettingsStore } from '../settings';
+import { useAISettingsStore, type CliModelSettings } from '../settings';
 import { readPermissionCatalog } from '../permission-catalog';
 import { getCustomCliHarnessDefinition } from '../custom-cli-harnesses';
 import {
@@ -54,10 +58,10 @@ import {
 import { mergeHydratedConversationState } from './chat-conversation-state';
 import {
   claimChatSend,
+  projectChatExecution,
   isChatConversationDeleted,
   registerChatAbortController,
   replaceConversationState,
-  releaseChatAbortController,
   setConversationState,
   type ChatStoreGet,
   type ChatStoreSet,
@@ -72,13 +76,16 @@ import type { ChatMessage } from './chat-types';
 import { recoverInterruptedChatTurns } from './chat-turn-repository';
 import { createChatTurnLifecycle, type ChatTurnLifecycle } from './chat-turn-lifecycle';
 import { assembleTurnModelMessages } from './assemble-turn-context';
-import { executeCliTurn } from './execute-cli-turn';
-import { executeHostedTurn, HostedStopTerminalError } from './execute-hosted-turn';
+import {
+  defaultAgentTurnEngine,
+  type AgentTurnCommonContext,
+} from './agent-turn-engine';
+import { HostedStopTerminalError } from './execute-hosted-turn';
 import { CHAT_TURN_MATERIALIZED_EVENT } from '../../../shared/conversation-ledger-ipc';
 import { createCliTranscriptAccumulator, materializeCliToolBlocks } from '../transports/cli';
 import { hostedTurnEventType } from '../transports/hosted';
 import { hostedCodexBridge, prepareHostedCodexContribution } from '../hosted-gateway';
-import { executeHostedCodexTurn, HostedCodexTurnExecutionError } from './execute-hosted-codex-turn';
+import { HostedCodexTurnExecutionError } from './execute-hosted-codex-turn';
 import type { AgentCapabilityControl } from '../../../shared/agent-capability-controls';
 import { requireFreshMolecularTrialConversation } from '../molecular-trial-admission';
 import { readMolecularPromptTrial } from '../molecular-prompt-trials';
@@ -99,6 +106,7 @@ type RunChatTurnOptions = ChatSendOptions & {
   readonly onUserMessageAccepted?: () => void;
   readonly routeSelection?: AssistantRouteSelection;
   readonly routeSnapshot?: AssistantTurnRouteSnapshot;
+  readonly cliModelSettings?: CliModelSettings;
 };
 
 function providerResponseMessage(responseBody: unknown): string | null {
@@ -192,12 +200,17 @@ export async function runChatTurn(
       : null;
   const requestedConvId = conversationId?.trim() || get().currentConversationId || '';
   if (requestedConvId && isChatConversationDeleted(requestedConvId)) return 'not_started';
+  const provisionalConversationId = requestedConvId || crypto.randomUUID();
   const sendLeaseKey = requestedConvId || `new:${turnWorkspacePath ?? 'workspace-less'}`;
-  const sendClaim = claimChatSend(sendLeaseKey);
+  const sendClaim = claimChatSend(sendLeaseKey, provisionalConversationId);
   if (!sendClaim) return 'not_started';
 
   const provisionalTurnId = crypto.randomUUID();
-  const provisionalConversationId = requestedConvId || crypto.randomUUID();
+  const unscopedSet = set;
+  let callbacksOpen = true;
+  set = (patch) => {
+    if (callbacksOpen && sendClaim.isCurrent()) unscopedSet(patch);
+  };
   const hostedTurnIdentity = {
     workflowId: provisionalConversationId,
     runId: provisionalTurnId,
@@ -214,9 +227,7 @@ export async function runChatTurn(
     }
   };
   const releasePrestartClaim = () => {
-    if (requestedConvId) {
-      releaseChatAbortController(requestedConvId);
-    }
+    callbacksOpen = false;
     sendClaim.release();
   };
   const setNotStartedError = (error: UserMessage) => {
@@ -248,6 +259,23 @@ export async function runChatTurn(
     releasePrestartClaim();
     return 'not_started';
   }
+  if (uncapturedRouteResolution?.status === 'blocked') {
+    const preferred = uncapturedRouteResolution.preferred;
+    if (!preferred) {
+      setNotStartedError(userMessage('assistant.routeUnavailable'));
+    } else if (preferred.kind === 'hosted') {
+      const readiness = getAssistantRouteReadiness(preferred, settings);
+      const label =
+        getAssistantRouteReadinessLabel(readiness) ?? userMessage('assistant.unavailable');
+      setNotStartedError(
+        userMessageWithValues('assistant.hostedNotReady', { reason: userMessageValue(label) })
+      );
+    } else {
+      setNotStartedError(userMessage('assistant.routeNotReady'));
+    }
+    releasePrestartClaim();
+    return 'not_started';
+  }
   let routeForTurn: AssistantRouteSelection;
   let turnRouteSnapshot: AssistantTurnRouteSnapshot;
   let resolvedCapability: AgentCapabilityControl | null = null;
@@ -266,9 +294,7 @@ export async function runChatTurn(
         uncapturedRouteResolution?.status === 'selected' ||
         uncapturedRouteResolution?.status === 'fallback'
           ? uncapturedRouteResolution.route
-          : uncapturedRouteResolution?.status === 'blocked'
-            ? uncapturedRouteResolution.preferred
-            : null;
+          : null;
       if (!activeRoute) {
         throw new Error('No executable AI route is available in this build.');
       }
@@ -280,20 +306,22 @@ export async function runChatTurn(
     releasePrestartClaim();
     return 'not_started';
   }
+  const cliModelSettings =
+    options?.cliModelSettings ?? captureCliModelSettings(routeForTurn, settings.cliModelSettings);
+  const turnModel = cliModelSettings?.model ?? turnRouteSnapshot.model;
   if (
     routeForTurn.kind === 'cli' &&
     routeForTurn.transport === 'codex-sdk' &&
     !routeForTurn.customHarnessId
   ) {
     const detected = settings.agentDetection?.codex;
-    const selection = settings.cliModelSettings?.['codex-sdk'];
     if (detected?.modelCatalog) {
       const models = detected.models ?? [];
       const error: UserMessage | null =
         detected.modelCatalog.status !== 'complete' ||
         detected.modelCatalog.observedModelCount !== models.length
           ? userMessage('assistant.modelsUnavailable')
-          : validateModelSelection(models, selection?.model, null, null);
+          : validateModelSelection(models, cliModelSettings?.model, null, null);
       if (error) {
         setNotStartedError(error);
         releasePrestartClaim();
@@ -445,6 +473,7 @@ export async function runChatTurn(
     throw error;
   }
   let controller: AbortController | null = null;
+  let startedTurn = false;
   let convId: string = '';
   let turnId: string | null = null;
   let turnLifecycle: ChatTurnLifecycle | null = null;
@@ -468,7 +497,8 @@ export async function runChatTurn(
     turnLifecycle?.trackShadowLedgerAppend(...args);
   };
   const finishTurn: ChatTurnLifecycle['finishTurn'] = async (...args) => {
-    if (convId && isChatConversationDeleted(convId)) return;
+    if (!callbacksOpen || !sendClaim.isCurrent() || (convId && isChatConversationDeleted(convId)))
+      return;
     await turnLifecycle?.finishTurn(...args);
   };
   try {
@@ -571,9 +601,11 @@ export async function runChatTurn(
     const getConv = () => get()._convStates.get(convId) ?? EMPTY_CONV_STATE;
 
     controller = new AbortController();
+    startedTurn = true;
     registerChatAbortController(convId, controller);
 
-    setConversationState(set, convId, () => ({ isLoading: true, error: null }));
+    projectChatExecution(set, convId);
+    setConversationState(set, convId, () => ({ error: null }));
 
     const isFirstMessage = getConv().messages.length === 0;
     if (isFirstMessage && !agentTransport && !hostedTier && apiKey) {
@@ -589,7 +621,6 @@ export async function runChatTurn(
         routeForTurn.kind === 'cli' && routeForTurn.customHarnessId
           ? getCustomCliHarnessDefinition(routeForTurn.customHarnessId)
           : null;
-      const cliModelSettings = customHarness ?? settings.cliModelSettings?.[agentTransport];
       generateTitle = () =>
         generateCliConversationTitle({
           session: {
@@ -639,7 +670,7 @@ export async function runChatTurn(
         route_kind: turnRouteSnapshot.routeKind,
         host_id: turnRouteSnapshot.hostId,
         provider: turnRouteSnapshot.provider,
-        model: turnRouteSnapshot.model,
+        model: turnModel,
         transport: turnRouteSnapshot.transport,
         authority_profile_id: turnRouteSnapshot.authorityProfileId,
         permission_mode: turnRouteSnapshot.permissionMode,
@@ -664,6 +695,8 @@ export async function runChatTurn(
       attachment_manifests: userMsg.attachments,
     });
     if (isChatConversationDeleted(convId)) return 'not_started';
+    sendClaim.acceptTurn(turnId);
+    projectChatExecution(set, convId);
     turnLifecycle = createChatTurnLifecycle({
       set,
       conversationId: convId,
@@ -760,7 +793,7 @@ export async function runChatTurn(
       routeKind: turnRouteSnapshot.routeKind,
       hostId: turnRouteSnapshot.hostId,
       provider: turnRouteSnapshot.provider,
-      model: turnRouteSnapshot.model,
+      model: turnModel,
       transport: turnRouteSnapshot.transport,
       authorityProfileId: turnRouteSnapshot.authorityProfileId,
       permissionMode: turnRouteSnapshot.permissionMode,
@@ -773,7 +806,6 @@ export async function runChatTurn(
     };
     setConversationState(set, convId, (prev) => ({
       turns: { ...prev.turns, [turnId as string]: turnSummary },
-      activeTurnId: turnId,
     }));
 
     try {
@@ -794,7 +826,7 @@ export async function runChatTurn(
           generatedTitle
         );
         if (!updated || isChatConversationDeleted(titleConversationId)) return;
-        set((current) => ({
+        unscopedSet((current) => ({
           conversations: current.conversations.map((conversation) =>
             conversation.id === titleConversationId && conversation.title === 'New conversation'
               ? { ...conversation, title: generatedTitle }
@@ -857,122 +889,14 @@ export async function runChatTurn(
       ? null
       : await readAgentPresentationPreferences();
 
-    if (agentTransport) {
-      const folders = turnExecutionFolders;
-      const permissionMode: AgentCliPermissionMode =
-        turnRouteSnapshot.permissionMode ?? DEFAULT_CLI_PERMISSION_MODE;
-      const customHarness =
-        routeForTurn.kind === 'cli' && routeForTurn.customHarnessId
-          ? getCustomCliHarnessDefinition(routeForTurn.customHarnessId)
-          : null;
-      const binaryPathOverride =
-        customHarness?.executablePath ?? settings.cliExecutablePathOverrides?.[agentTransport];
-      const cliModelSettings = customHarness
-        ? {
-            model: customHarness.model,
-            reasoningEffort: customHarness.reasoningEffort,
-            serviceTier: customHarness.serviceTier,
-            personality: customHarness.personality,
-          }
-        : settings.cliModelSettings?.[agentTransport];
-      await executeCliTurn({
-        set,
-        conversationId: convId,
-        turnId,
-        transport: agentTransport,
-        ...(binaryPathOverride ? { binaryPathOverride } : {}),
-        permissionMode,
-        permissions: turnPermissions,
-        additionalAgentInstructions: buildAgentExecutionInstructions(
-          settings.additionalAgentInstructions,
-          agentPresentationPreferences
-        ),
-        cliModelSettings:
-          molecularTrialReasoningEffort === undefined
-            ? cliModelSettings
-            : {
-                ...cliModelSettings,
-                model: cliModelSettings?.model ?? null,
-                reasoningEffort: molecularTrialReasoningEffort,
-              },
-        folders,
-        expandedMessages,
-        content,
-        stagedReferenceIds,
-        allowedExistingReferenceIds: exposedReferenceIds,
-        workspaceScope: inlineReferenceWorkspaceScope,
-        isWorkspaceScopeCurrent: isInlineReferenceWorkspaceScopeCurrent,
-        workspacePath: turnWorkspacePath,
-        controller,
-        transcript: cliTranscript,
-        queueTerminalMessage,
-        queueProposedEntityReference,
-        queueMaterializedEntityReference,
-        capability: resolvedCapability,
-        capabilitySelection: options?.capabilitySelection,
-        attachments: userMsg.attachments,
-        finishTurn,
-      });
-      controller = null;
-      return 'started';
-    }
-
-    if (hostedTier) {
-      const fixedBridge = hostedCodexBridge();
-      if (!fixedBridge) throw new Error('DNAForge AI is unavailable in this environment.');
-      const folders = turnExecutionFolders;
-      await executeHostedCodexTurn({
-        permissions: turnPermissions,
-        bridge: fixedBridge,
-        set,
-        get,
-        conversationId: convId,
-        turnId,
-        tier: hostedTier,
-        folders,
-        expandedMessages,
-        currentUserMessageId: userMsg.id,
-        stagedReferenceIds,
-        allowedExistingReferenceIds: exposedReferenceIds,
-        workspaceScope: inlineReferenceWorkspaceScope,
-        isWorkspaceScopeCurrent: isInlineReferenceWorkspaceScopeCurrent,
-        workspacePath: turnWorkspacePath,
-        additionalAgentInstructions: buildAgentExecutionInstructions(
-          settings.additionalAgentInstructions,
-          agentPresentationPreferences
-        ),
-        controller,
-        queueTerminalMessage,
-        queueProposedEntityReference,
-        queueMaterializedEntityReference,
-        finishTurn,
-      });
-      controller = null;
-      return 'started';
-    }
-
-    if (!apiKey) {
-      console.error('[Chat] sendMessage aborted at model creation: apiKey unexpectedly null');
-      setConversationState(set, convId, () => ({
-        error: userMessageWithValues('assistant.keyMissing', {
-          provider: userMessageValue(getProviderMeta(provider).label),
-        }),
-      }));
-      return 'started';
-    }
-
-    const folders = turnExecutionFolders;
-    await executeHostedTurn({
+    const commonTurnContext: AgentTurnCommonContext = {
       set,
       get,
       conversationId: convId,
       turnId,
-      provider,
-      modelName,
-      apiKey,
-      folders,
-      modelMessages,
+      folders: turnExecutionFolders,
       content,
+      expandedMessages,
       allowedExistingReferenceIds: exposedReferenceIds,
       workspaceScope: inlineReferenceWorkspaceScope,
       isWorkspaceScopeCurrent: isInlineReferenceWorkspaceScopeCurrent,
@@ -986,6 +910,78 @@ export async function runChatTurn(
       queueProposedEntityReference,
       queueMaterializedEntityReference,
       finishTurn,
+    };
+
+    if (agentTransport) {
+      const permissionMode: AgentCliPermissionMode =
+        turnRouteSnapshot.permissionMode ?? DEFAULT_CLI_PERMISSION_MODE;
+      const customHarness =
+        routeForTurn.kind === 'cli' && routeForTurn.customHarnessId
+          ? getCustomCliHarnessDefinition(routeForTurn.customHarnessId)
+          : null;
+      const binaryPathOverride =
+        customHarness?.executablePath ?? settings.cliExecutablePathOverrides?.[agentTransport];
+      await defaultAgentTurnEngine.executeTurn({
+        kind: 'cli',
+        common: commonTurnContext,
+        transport: agentTransport,
+        ...(binaryPathOverride ? { binaryPathOverride } : {}),
+        permissionMode,
+        permissions: turnPermissions,
+        cliModelSettings:
+          molecularTrialReasoningEffort === undefined
+            ? cliModelSettings
+            : {
+                ...cliModelSettings,
+                model: cliModelSettings?.model ?? null,
+                reasoningEffort: molecularTrialReasoningEffort,
+              },
+        stagedReferenceIds,
+        transcript: cliTranscript,
+        capability: resolvedCapability,
+        capabilitySelection: options?.capabilitySelection,
+        attachments: userMsg.attachments,
+      });
+      controller = null;
+      return 'started';
+    }
+
+    if (hostedTier) {
+      const fixedBridge = hostedCodexBridge();
+      if (!fixedBridge) throw new Error('DNAForge AI is unavailable in this environment.');
+      hostedTurnPrepared = false;
+      await defaultAgentTurnEngine.executeTurn({
+        kind: 'hosted-codex',
+        common: commonTurnContext,
+        bridge: fixedBridge,
+        tier: hostedTier,
+        permissions: turnPermissions,
+        currentUserMessageId: userMsg.id,
+        stagedReferenceIds,
+      });
+      controller = null;
+      return 'started';
+    }
+
+    if (!apiKey) {
+      console.error('[Chat] sendMessage aborted at model creation: apiKey unexpectedly null');
+      const missingKeyMessage = userMessageWithValues('assistant.keyMissing', {
+        provider: userMessageValue(getProviderMeta(provider).label),
+      });
+      await finishTurn('failed', 'missing_api_key', missingKeyMessage);
+      setConversationState(set, convId, () => ({
+        error: missingKeyMessage,
+      }));
+      return 'started';
+    }
+
+    await defaultAgentTurnEngine.executeTurn({
+      kind: 'byok',
+      common: commonTurnContext,
+      provider,
+      modelName,
+      apiKey,
+      modelMessages,
       trackShadowLedgerAppend,
     });
     controller = null;
@@ -1012,7 +1008,6 @@ export async function runChatTurn(
       setConversationState(set, convId, (prev) => ({
         messages: [...prev.messages, ...activityMessages, stoppedMsg],
         streamingBlocks: [],
-        isStreaming: false,
         error: null,
       }));
       for (const msg of activityMessages) {
@@ -1037,7 +1032,6 @@ export async function runChatTurn(
         setConversationState(set, convId, (prev) => ({
           messages: [...prev.messages, ...activityMessages],
           streamingBlocks: [],
-          isStreaming: false,
         }));
         for (const msg of activityMessages) {
           queueTerminalMessage(msg);
@@ -1069,28 +1063,17 @@ export async function runChatTurn(
     return turnLifecycle ? 'started' : 'not_started';
   } finally {
     await cancelPreparedHostedTurn();
-    if (convId) {
-      if (!controller?.signal.aborted) {
-        controller?.abort();
-      }
-      releaseChatAbortController(convId);
-      setConversationState(set, convId, () => ({
-        isLoading: false,
-        isStreaming: false,
-        streamingBlocks: [],
-      }));
-    } else {
-      if (requestedConvId) {
-        releaseChatAbortController(requestedConvId);
-        setConversationState(set, requestedConvId, () => ({
-          isLoading: false,
-          isStreaming: false,
+    callbacksOpen = false;
+    if (sendClaim.isCurrent()) {
+      if (startedTurn && !controller?.signal.aborted) controller?.abort();
+      sendClaim.release();
+      const projectionId = convId || requestedConvId;
+      if (startedTurn && projectionId) {
+        setConversationState(unscopedSet, projectionId, () => ({
+          ...conversationExecution(projectionId).projection(),
           streamingBlocks: [],
         }));
-      } else {
-        set({ isLoading: false, isStreaming: false, streamingBlocks: [] });
       }
     }
-    sendClaim.release();
   }
 }

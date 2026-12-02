@@ -1,36 +1,40 @@
+import { INTERACTION_CLASS } from '@waypoint/ui-components';
 import { reportSaveFailure } from '../lib/report-save-failure';
-import { useDocumentLifecycle } from '../shared/use-document-lifecycle';
+import { useDocumentLifecycle } from '../hooks/use-document-lifecycle';
 import { toUserMessage, userMessage } from '@waypoint/user-messages';
 import { captureWorkspaceSessionIntent } from '../features/workspace-session/public/electron-session';
 import { useState, useEffect, useMemo, useCallback, useRef, lazy, Suspense } from 'react';
 import { getLanguageForFile, isBinaryContent, getFilename } from '../utils/fileTypes';
 import { useCanvasStore } from '../features/canvas/store';
-import { useDarkMode } from '../shared/context/DarkModeContext';
-import { findPreservedMigrationRawSource } from '../shared/benchling-migration-raw-source';
+import { useDarkMode } from '../context/DarkModeContext';
+import { findPreservedMigrationRawSource } from '@waypoint/scientific-artifacts/shared/benchling-migration-raw-source';
 import { platform } from '../platform';
 import { isBrowserOnly, isHostedBrowserRuntime } from '../utils/environment';
 import { preservedMigrationRawSourceTabType } from '../shared/benchling-migration-preserved-source-routing';
 import { commitReadableContent, failReadableContent } from '../lib/readable-content-telemetry';
-import { fingerprintText, useUnsavedDraftRecovery } from '../shared/unsaved-draft-recovery';
+import { fingerprintText, useUnsavedDraftRecovery } from '../lib/unsaved-draft-recovery';
 import { useToastStore } from '../stores/toast-store';
 import { useWorkspaceStore } from '../stores/workspaceStore';
-import { isPathInsideBoundary } from '../shared/path-boundary';
+import { isPathInsideBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
+import { parseSequenceDataLayerPath } from '../shared/sequence-data-layer-path';
 import type { EditorView } from '@codemirror/view';
 import {
   FileDocumentDraft,
+  saveCurrentFileEdits,
   waitForFileDocumentSaves,
 } from '../features/workspace/public/file-document-draft';
 import {
   FileDocumentClient,
   getFileDocumentClient,
-} from '../features/workspace/public/file-document-client';
+} from '../features/workspace/file-document-client';
 import { terminalTextFromEditor } from '../features/terminal/terminal-editor-input';
 import { runInIntegratedTerminal } from '../features/terminal/terminal-events';
 import { COMMAND_IDS, COMMAND_SCOPES, useCommandHandler } from '../commands';
 
+import { MAX_FULL_TEXT_FILE_SIZE } from '../shared/text-file-limits';
+
 const CodeEditor = lazy(() => import('./CodeEditor'));
 
-const MAX_FULL_TEXT_FILE_SIZE = 2 * 1024 * 1024;
 const MAX_LARGE_PREVIEW_SOURCE_BYTES = 16 * 1024 * 1024;
 const LARGE_PREVIEW_BYTES = 128 * 1024;
 const MAX_PRESERVED_RAW_SOURCE_VERIFICATION_BYTES = 64 * 1024 * 1024;
@@ -102,13 +106,17 @@ export function TextViewerTab({
   const offeredNativeRecovery = useRef<string | null>(null);
   const lastNativeError = useRef<string | null>(null);
   const [nativeReadOnly, setNativeReadOnly] = useState(false);
-  const readOnly = requestedReadOnly || nativeReadOnly;
+  const sequenceDataLayer = useMemo(() => parseSequenceDataLayerPath(filePath), [filePath]);
+  const readOnly = requestedReadOnly || nativeReadOnly || Boolean(sequenceDataLayer);
   const document = useMemo(
     () =>
-      isBrowserOnly() || isHostedBrowserRuntime() || (requestedReadOnly && Boolean(sourceFileName))
+      sequenceDataLayer ||
+      isBrowserOnly() ||
+      isHostedBrowserRuntime() ||
+      (requestedReadOnly && Boolean(sourceFileName))
         ? new FileDocumentDraft(filePath)
         : getFileDocumentClient(filePath),
-    [filePath, requestedReadOnly, sourceFileName]
+    [filePath, requestedReadOnly, sequenceDataLayer, sourceFileName]
   );
   useEffect(() => {
     setNativeReadOnly(
@@ -409,6 +417,45 @@ export function TextViewerTab({
       };
 
       try {
+        if (sequenceDataLayer) {
+          const saved = await platform().sequenceDataLayers.run({
+            operation: 'inspect',
+            project: sequenceDataLayer.workspaceRoot,
+            id: sequenceDataLayer.id,
+          });
+          if (cancelled) return;
+          if (
+            saved.status !== 'published' ||
+            saved.path !== filePath ||
+            saved.document.id !== sequenceDataLayer.id
+          )
+            throw new Error('The saved sequence data layer could not be verified.');
+          const text = `${JSON.stringify(saved.document, null, 2)}\n`;
+          const bytes = new TextEncoder().encode(text);
+          if (bytes.byteLength > MAX_FULL_TEXT_FILE_SIZE) {
+            const previewSkipped = bytes.byteLength > MAX_LARGE_PREVIEW_SOURCE_BYTES;
+            const previewBytes = previewSkipped
+              ? 0
+              : Math.min(bytes.byteLength, LARGE_PREVIEW_BYTES);
+            updateOriginalContent(null);
+            updateEditedContent(null);
+            setLargePreview({
+              fileSizeBytes: bytes.byteLength,
+              previewText: previewSkipped
+                ? null
+                : new TextDecoder().decode(bytes.slice(0, previewBytes)),
+              previewBytes,
+              previewSkipped,
+            });
+          } else {
+            await document.load(text);
+            if (cancelled) return;
+            updateOriginalContent(document.persistedContent);
+            updateEditedContent(document.content);
+          }
+          setLoading(false);
+          return;
+        }
         if (isBrowserOnly()) {
           try {
             const loaded = await loadFromPlatform({ emptyFileIsReal: false });
@@ -441,7 +488,15 @@ export function TextViewerTab({
     return () => {
       cancelled = true;
     };
-  }, [document, filePath, filename, projectAvailable, updateEditedContent, updateOriginalContent]);
+  }, [
+    document,
+    filePath,
+    filename,
+    projectAvailable,
+    sequenceDataLayer,
+    updateEditedContent,
+    updateOriginalContent,
+  ]);
 
   useEffect(() => {
     if (loading) return;
@@ -544,15 +599,16 @@ export function TextViewerTab({
   useDocumentLifecycle({
     target: { kind: 'file', filePath },
     tabId: canvasTabId,
+    readRevision: () => document.revision,
     isDirty: () => !readOnly && document.content !== document.persistedContent,
-    save: async () => {
-      let success: boolean;
-      do {
-        success = await handleSave();
-        if (!mountedRef.current || currentDocumentRef.current !== document) return false;
-      } while (success && !readOnly && document.content !== document.persistedContent);
-      return success;
-    },
+    save: () =>
+      readOnly
+        ? Promise.resolve(true)
+        : saveCurrentFileEdits(
+            document,
+            handleSave,
+            () => mountedRef.current && currentDocumentRef.current === document
+          ),
     discard: () => {
       if (document instanceof FileDocumentClient) document.discard();
       else document.change(document.persistedContent);
@@ -605,7 +661,7 @@ export function TextViewerTab({
           </div>
           <button
             onClick={handleCopyPath}
-            className="mt-4 px-3 py-1.5 text-sm bg-bg-muted hover:bg-bg-subtle rounded transition-colors"
+            className={`${INTERACTION_CLASS} mt-4 px-3 py-1.5 text-sm bg-bg-muted rounded transition-colors`}
           >
             Copy Path
           </button>
@@ -655,7 +711,7 @@ export function TextViewerTab({
               </button>
               <button
                 onClick={handleDiscard}
-                className="px-2 py-1 text-xs text-fg-muted hover:text-fg hover:bg-bg-muted rounded transition-colors"
+                className={`${INTERACTION_CLASS} px-2 py-1 text-xs text-fg-muted rounded transition-colors`}
                 title="Discard changes"
               >
                 Discard
@@ -673,7 +729,7 @@ export function TextViewerTab({
                   title="Run the saved file in the active terminal"
                   disabled={loading || Boolean(error) || isBinary}
                   onClick={runFile}
-                  className="px-2 py-1 text-xs text-fg-muted hover:text-fg hover:bg-bg-muted rounded"
+                  className={`${INTERACTION_CLASS} px-2 py-1 text-xs text-fg-muted rounded`}
                 >
                   Run saved file
                 </button>
@@ -682,7 +738,7 @@ export function TextViewerTab({
                 aria-label="Run Selection in Active Terminal"
                 disabled={!editorView}
                 onClick={() => runSelection()}
-                className="px-2 py-1 text-xs text-fg-muted hover:text-fg hover:bg-bg-muted rounded"
+                className={`${INTERACTION_CLASS} px-2 py-1 text-xs text-fg-muted rounded`}
               >
                 Run selection
               </button>
@@ -690,7 +746,7 @@ export function TextViewerTab({
                 aria-label="Run Selection in New Terminal"
                 disabled={!editorView}
                 onClick={() => runSelection(true)}
-                className="px-2 py-1 text-xs text-fg-muted hover:text-fg hover:bg-bg-muted rounded"
+                className={`${INTERACTION_CLASS} px-2 py-1 text-xs text-fg-muted rounded`}
               >
                 Run in new terminal
               </button>
@@ -698,7 +754,7 @@ export function TextViewerTab({
           )}
           <button
             onClick={handleCopyPath}
-            className="px-2 py-1 text-xs text-fg-muted hover:text-fg hover:bg-bg-muted rounded transition-colors"
+            className={`${INTERACTION_CLASS} px-2 py-1 text-xs text-fg-muted rounded transition-colors`}
             title={filePath}
           >
             {copied ? 'Copied!' : 'Copy Path'}
@@ -734,10 +790,9 @@ export function TextViewerTab({
           {}
           <button
             onClick={() => setShowLineNumbers(!showLineNumbers)}
-            className={`px-2 py-1 text-xs rounded transition-colors ${
-              showLineNumbers
-                ? 'bg-accent/10 text-accent'
-                : 'text-fg-muted hover:text-fg hover:bg-bg-muted'
+            data-selected={showLineNumbers}
+            className={`${INTERACTION_CLASS} px-2 py-1 text-xs rounded transition-colors ${
+              showLineNumbers ? 'bg-accent/10 text-accent' : 'text-fg-muted '
             }`}
             title="Toggle line numbers"
           >
@@ -747,10 +802,9 @@ export function TextViewerTab({
           {}
           <button
             onClick={() => setWordWrap(!wordWrap)}
-            className={`px-2 py-1 text-xs rounded transition-colors ${
-              wordWrap
-                ? 'bg-accent/10 text-accent'
-                : 'text-fg-muted hover:text-fg hover:bg-bg-muted'
+            data-selected={wordWrap}
+            className={`${INTERACTION_CLASS} px-2 py-1 text-xs rounded transition-colors ${
+              wordWrap ? 'bg-accent/10 text-accent' : 'text-fg-muted '
             }`}
             title="Toggle word wrap"
           >
@@ -857,7 +911,7 @@ function LargeTextPreviewView({
         </div>
         <button
           onClick={onCopyPath}
-          className="px-2 py-1 text-xs text-fg-muted hover:text-fg hover:bg-bg-muted rounded transition-colors flex-shrink-0"
+          className={`${INTERACTION_CLASS} px-2 py-1 text-xs text-fg-muted rounded transition-colors flex-shrink-0`}
           title={filePath}
         >
           {copied ? 'Copied!' : 'Copy Path'}

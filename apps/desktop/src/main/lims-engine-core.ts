@@ -1,9 +1,15 @@
+import type { RelocatedSavedPrimer } from './relocate-primer-artifacts';
+import { deterministicSchemaId } from '@waypoint/scientific-artifacts/shared/entity-types';
 import { execFileSync } from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import { existsSync } from 'fs';
 import { dirname, isAbsolute, relative, resolve } from 'path';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
+import {
+  assertLimsAgendaDefinition,
+  assertLimsTemporalEdits,
+} from '@waypoint/scientific-artifacts/shared/lims-temporal';
 import { resolveSavedRegistryProject } from './registry-entity-project';
 import { setupEnvironment } from 'dugite';
 
@@ -12,7 +18,7 @@ import {
   pathRelativeToBoundary,
   rebasePath,
   stripTrailingSep,
-} from '../shared/path-boundary';
+} from '@waypoint/scientific-artifacts/shared/path-boundary';
 import {
   LIMS_BUILTIN_SCHEMAS,
   LIMS_DEFAULT_ID_SCHEMES,
@@ -49,21 +55,21 @@ import {
   type LimsSchemaKind,
   type LimsSetIdSchemeInput,
   type LimsUpdateEntityInput,
-} from '../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 import {
   isEntityRecordArtifactProjection,
   REGISTRY_ARTIFACT_SEARCH_PROJECTION_KEY,
-} from '../shared/registry-file-types';
+} from '@waypoint/scientific-artifacts/shared/registry-file-types';
 import { registrySourceEligibilitySql } from './registry-source-eligibility';
 import {
   isPortableEntitySchemaRevisionSnapshot,
   type ProjectableEntitySchemaRevisionSnapshot,
-} from '../shared/entity-schema';
+} from '@waypoint/scientific-artifacts/shared/entity-schema';
 import {
   isProjectableRelationshipSchemaRevisionSnapshot,
   type ProjectableRelationshipSchemaRevisionSnapshot,
-} from '../shared/relationship-schema';
-import { validateSequenceSchemaPropertyFields } from '../shared/sequence-entity-schema';
+} from '@waypoint/scientific-artifacts/shared/relationship-schema';
+import { validateSequenceSchemaPropertyFields } from '@waypoint/scientific-artifacts/shared/sequence-entity-schema';
 import {
   BUILTIN_SEQUENCE_SCHEMA_ID,
   BUILTIN_SEQUENCE_SCHEMA_REVISION_ID,
@@ -71,7 +77,7 @@ import {
   SEQUENCE_SCHEMA_V2_FIELD_DEFINITIONS,
   SEQUENCE_SCHEMA_V2_REVISION_ID,
   SEQUENCE_SCHEMA_V1_REVISION_ID,
-} from '../shared/sequence-entity-schema';
+} from '@waypoint/scientific-artifacts/shared/sequence-entity-schema';
 import { prepareCachedStatement } from './sqlite-statement-cache';
 
 export const LOCAL_ACTOR = 'local-user';
@@ -1094,7 +1100,13 @@ export function backfillLimsRegistryIdsInDb(
 
 export function relocateLimsEntityFileRefsInDb(
   db: Database.Database,
-  input: { workspaceRoot: string; oldPath: string; newPath: string; actor?: string }
+  input: {
+    workspaceRoot: string;
+    oldPath: string;
+    newPath: string;
+    actor?: string;
+    savedPrimers?: ReadonlyMap<string, RelocatedSavedPrimer>;
+  }
 ): { rebasedEntityIds: string[]; workspaceIds: Array<number | null> } {
   const oldAbs = stripTrailingSep(resolve(input.oldPath));
   const newAbs = stripTrailingSep(resolve(input.newPath));
@@ -1178,6 +1190,20 @@ export function relocateLimsEntityFileRefsInDb(
       }
     }
 
+    const saved = input.savedPrimers?.get(before.id);
+    if (saved) {
+      const artifact = nextFields.artifact;
+      if (
+        !artifact ||
+        typeof artifact !== 'object' ||
+        !('schema' in artifact) ||
+        artifact.schema !== 'dnaforge.primer'
+      )
+        throw new Error('The registry does not own this saved primer.');
+      nextFields.artifact = { ...artifact, relativePath: saved.relativePath, contentHash: saved.sha256 };
+      nextFields.bindings = saved.bindings;
+      changed = true;
+    }
     if (!changed) continue;
 
     const eventSeq = nextEventSeq(db);
@@ -1482,6 +1508,8 @@ export function updateLimsEntityInsideTx(
       ? input.fields
       : { ...existing.fields, ...input.fields }
     : existing.fields;
+  if (input.fields && !input.projectionSchema)
+    assertLimsTemporalEdits(input.fields, definitions, existing.fields);
   const { incomplete } = assertEntityValid(projectedKind, fields, schema.fieldsJson);
   const formulaKeys = new Set(
     definitions.filter((field) => field.type === 'formula_result').map((field) => field.key)
@@ -2329,6 +2357,7 @@ export function validateSchemaInput(
   }
   const keys = new Set<string>();
   for (const field of fields) {
+    assertLimsAgendaDefinition(field);
     if (!field.key || !/^[A-Za-z][A-Za-z0-9_]*$/.test(field.key)) {
       throw new Error(`Invalid LIMS field key: ${field.key}`);
     }
@@ -2343,9 +2372,7 @@ export function validateSchemaInput(
   }
 }
 
-export function deterministicSchemaId(kind: string, name: string): string {
-  return `schema-${kind}-${name.replace(/[^A-Za-z0-9_-]/g, '-')}`;
-}
+export { deterministicSchemaId };
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

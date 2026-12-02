@@ -15,14 +15,10 @@ import {
   soleReadableProjectRoot,
   soleWritableProjectRoot,
 } from '../../shared/project-root-selection';
-import { normalizePathForBoundary, pathIsAtOrUnder } from '../../shared/path-boundary';
+import { normalizePathForBoundary, pathIsAtOrUnder } from '@waypoint/scientific-artifacts/shared/path-boundary';
+import { recordSampleRegistrationBreadcrumb } from '../../lib/renderer-breadcrumbs';
 
 export interface OpenWorkspaceContext {
-  currentLegacyWorkspacePath?: string | null;
-  setLegacyWorkspacePath?: (
-    path: string,
-    options?: { addToRecents?: boolean; isCurrent?: () => boolean }
-  ) => Promise<void>;
   openFile?: (request: {
     filePath: string;
     label: string;
@@ -45,7 +41,6 @@ let nextOpenRequest = 0;
 let latestForegroundRequest = 0;
 let latestCommittedReplace = 0;
 let foregroundPresentation: AbortController | undefined;
-let compatibilityWrite: Promise<void> = Promise.resolve();
 
 export async function openWorkspaceFromSource(
   source: WorkspaceSource,
@@ -128,6 +123,7 @@ export async function openWorkspaceFromSource(
       onMinted: () => lifecycle.phase('minted'),
       importId: options.importId,
       inPlace: options.inPlace,
+      sampleRegistrationId: source.kind === 'sample-template' ? lifecycle.operationId : undefined,
     });
 
     materializedRoots = new Set(
@@ -142,7 +138,10 @@ export async function openWorkspaceFromSource(
     );
     if (options.addToRecents !== false) {
       lifecycle.stage('registration');
-      await persistRecentRoots(instance.rootFolders);
+      await persistRecentRoots(
+        instance.rootFolders,
+        source.kind === 'sample-template' ? lifecycle.operationId : undefined
+      );
       lifecycle.phase('registered');
     }
 
@@ -218,46 +217,28 @@ export async function openWorkspaceFromSource(
         releaseProjectLifecycle(root.path);
     }
     for (const root of instance.rootFolders) bindProjectLifecycle(root.path, lifecycle);
-    useWorkspaceStore.setState({
-      lastRemovedFolderPath:
-        current.lastRemovedFolderPath &&
-        openedRoots.has(normalizePathForBoundary(current.lastRemovedFolderPath))
-          ? null
-          : current.lastRemovedFolderPath,
+    useWorkspaceStore.getState().commitMountedFolders({
       folders: projectedFolders,
       expandedPaths,
       activeWorkspaceFile: ownsPresentation()
         ? (instance.workspaceFilePath ?? current.activeWorkspaceFile)
         : current.activeWorkspaceFile,
-      error: null,
     });
 
     lifecycle.phase('mounted');
     lifecycle.stage('selection');
-    const compatibilityPath = options.makeCurrent
-      ? (soleWritableProjectRoot(instance.rootFolders)?.path ??
-        selectLegacyCompatibilityPath(projectedFolders))
-      : selectLegacyCompatibilityPath(projectedFolders);
-    if (
-      compatibilityPath &&
-      context.setLegacyWorkspacePath &&
-      (options.replaceCurrent || options.makeCurrent || !context.currentLegacyWorkspacePath)
-    ) {
-      const write = compatibilityWrite.then(async () => {
-        if (!ownsPresentation()) return;
-        await context.setLegacyWorkspacePath?.(compatibilityPath, {
-          addToRecents: false,
-          isCurrent: ownsPresentation,
-        });
-      });
-      compatibilityWrite = write.catch(() => {});
-      try {
-        await write;
-      } catch (error) {
-        lifecycle.phase('selection_failed');
-        console.warn('[workspace-loader] Failed to project legacy workspace path:', error);
-      }
-    }
+    const preferredPath =
+      ownsPresentation() &&
+      (options.replaceCurrent ||
+        options.makeCurrent ||
+        !useWorkspaceStore.getState().workspaceSelection.path)
+        ? ((options.makeCurrent
+            ? soleWritableProjectRoot(instance.rootFolders)?.path
+            : undefined) ??
+          selectDefaultWorkspacePath(projectedFolders) ??
+          undefined)
+        : undefined;
+    await useWorkspaceStore.getState().acceptMountedWorkspaceSelection(preferredPath);
 
     await context.onWorkspaceCommitted?.({ instance, options });
     const primaryRoot = soleReadableProjectRoot(instance.rootFolders)?.path;
@@ -342,6 +323,7 @@ export interface MaterializeWorkspaceOptions {
   onMinted?: () => void;
   importId?: string;
   inPlace?: boolean;
+  sampleRegistrationId?: string;
 }
 
 export async function materializeWorkspaceSource(
@@ -420,16 +402,26 @@ export async function materializeWorkspaceSource(
       };
     }
     case 'sample-template': {
-      const sample = await platform().workspace.createSampleInstance({
-        templateId: source.templateId,
-        mode: source.mode ?? 'reuse',
-      });
+      const sample = await observeSampleRegistration(
+        'createSampleInstance',
+        options.sampleRegistrationId,
+        () =>
+          platform().workspace.createSampleInstance({
+            templateId: source.templateId,
+            mode: source.mode ?? 'reuse',
+          })
+      );
       if (isManagedWorkspacesEnabled()) {
-        const managed = await platform().workspace.importManaged({
-          sourcePath: sample.rootPath,
-          displayName: sample.displayName,
-          importId,
-        });
+        const managed = await observeSampleRegistration(
+          'importManaged',
+          options.sampleRegistrationId,
+          () =>
+            platform().workspace.importManaged({
+              sourcePath: sample.rootPath,
+              displayName: sample.displayName,
+              importId,
+            })
+        );
         return {
           id: `managed:${managed.workspaceUuid}`,
           displayName: sample.displayName,
@@ -497,7 +489,7 @@ export function projectWorkspaceFolders(
   return folders;
 }
 
-export function selectLegacyCompatibilityPath(folders: WorkspaceFolder[]): string | null {
+export function selectDefaultWorkspacePath(folders: WorkspaceFolder[]): string | null {
   return soleWritableProjectRoot(folders)?.path ?? null;
 }
 
@@ -537,12 +529,51 @@ function stripTrailingSlash(path: string): string {
   return path.length > 1 ? path.replace(/[\\/]+$/, '') : path;
 }
 
-async function persistRecentRoots(roots: WorkspaceInstance['rootFolders']): Promise<void> {
+async function persistRecentRoots(
+  roots: WorkspaceInstance['rootFolders'],
+  sampleRegistrationId: string | undefined
+): Promise<void> {
   for (const root of roots) {
-    await platform().db.ensureWorkspaceOwner(root.path, root.pinned ? 'reference' : undefined, {
-      name: root.name || basenameForPath(root.path),
-      recordOpen: true,
-    });
+    await observeSampleRegistration('ensureWorkspaceOwner', sampleRegistrationId, () =>
+      platform().db.ensureWorkspaceOwner(root.path, root.pinned ? 'reference' : undefined, {
+        name: root.name || basenameForPath(root.path),
+        recordOpen: true,
+      })
+    );
+  }
+}
+
+async function observeSampleRegistration<T>(
+  method: 'createSampleInstance' | 'importManaged' | 'ensureWorkspaceOwner',
+  correlation: string | undefined,
+  request: () => Promise<T>
+): Promise<T> {
+  if (!correlation || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(correlation))
+    return request();
+  let startedAt: number;
+  try {
+    startedAt = performance.now();
+  } catch {
+    return request();
+  }
+  const record = (phase: 'start' | 'completed' | 'error'): void => {
+    try {
+      recordSampleRegistrationBreadcrumb({
+        method,
+        correlation,
+        phase,
+        duration_ms: performance.now() - startedAt,
+      });
+    } catch {}
+  };
+  record('start');
+  try {
+    const result = await request();
+    record('completed');
+    return result;
+  } catch (error) {
+    record('error');
+    throw error;
   }
 }
 

@@ -6,7 +6,7 @@ import {
   anchorsForStep,
   protocolForPdf,
   usePaperProtocolReviewStore,
-} from '../paper-protocol-review/public/store';
+} from '../paper-protocol-review/store';
 import {
   PdfPage,
   type PdfCitationTarget,
@@ -21,7 +21,7 @@ import { claimPdfRead, subscribePdfRead, type PdfReadOperation } from './telemet
 import { usePdfSourceWatcher } from './usePdfSourceWatcher';
 import { TelemetryBlockedSurface } from '../../components/TelemetryBlockedSurface';
 import { COMMAND_IDS, COMMAND_SCOPES, useCommandHandler, useCommandScope } from '../../commands';
-import { useCanvasStore } from '../canvas/public/store';
+import { useCanvasStore } from '../canvas/store';
 import { commitReadableContent, failReadableContent } from '../../lib/readable-content-telemetry';
 
 type PdfTabProps = {
@@ -499,7 +499,7 @@ function ToolbarButton({
   return (
     <button
       aria-label={label}
-      className="grid h-8 w-8 place-items-center text-base text-fg-muted hover:bg-bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-30"
+      className="grid h-8 w-8 place-items-center text-base text-fg-muted wp-interactive disabled:cursor-not-allowed disabled:opacity-30"
       disabled={disabled}
       onClick={onClick}
       type="button"

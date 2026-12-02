@@ -1,3 +1,15 @@
+import { getDb } from './database';
+import { managedRootDir } from './workspace-git';
+import {
+  assertInsideKnownWorkspace,
+  assertSameKnownWorkspaceRoot,
+} from '../workspace-git/known-workspace-scope';
+import {
+  assertExistingPlasmidPackageRoot,
+  materializeImportedSequencePackages,
+} from '../workspace-git/sequence-package-import';
+import { retainSequencePackage } from '../retain-sequence-package';
+import { writeWithBoundFileRetention } from '../saved-file-publication';
 import { appendProjectMemoryEventInMain } from '../project-memory';
 import { sequencePackageFilesystemHandlers } from './sequence-package-filesystem-handlers';
 import { resolveRegisteredProjectPath } from '../project-path-identity';
@@ -5,30 +17,26 @@ import { assertWorkspaceContentPublicationWritable } from './workspace-content-p
 import { nativeDocuments } from '../features/native-documents';
 
 import { handleGroup, mainIpc, sendRendererIpc } from '../../shared/ipc-contract';
+import { fsPackagesContract } from '../../shared/ipc/fs-packages.contract';
+import { convertFileSrcContract } from '../../shared/ipc/convert-file-src.contract';
 import { sequenceAlignmentHistoryContract } from '../../shared/ipc/sequence-alignment-history.contract';
 import { app, BrowserWindow } from 'electron';
 
 import { assertKnownWorkspaceContentWritable } from '../workspace-content-write-access';
 import { createHash } from 'node:crypto';
 import { assertWorkspaceMigrationActionsSettled } from '../workspace-migration-admission';
-import {
-  open,
-  readFile,
-  writeFile,
-  readdir,
-  mkdir,
-  lstat,
-  stat,
-  access,
-  rename,
-  cp,
-  rm,
-} from 'fs/promises';
+import { open, readFile, writeFile, readdir, mkdir, lstat, stat, access } from 'fs/promises';
 import { createReadStream, watch, watchFile, unwatchFile, type FSWatcher } from 'fs';
-import { basename, isAbsolute, join } from 'path';
+import { isAbsolute, join } from 'path';
 import { HARD_CAP_BYTES, OversizedFileError } from '../../shared/oversized-guard';
 import { planMoveIntoDirectory } from '../move-path';
-import { assertSafePath, withSafeWritablePath, withSafeWritablePaths } from './path-allowlist';
+import { movePathWithoutReplacement, renamePathWithoutReplacement } from '../move-path-exclusively';
+import {
+  assertSafePath,
+  resolveCanonicalPath,
+  withSafeWritablePath,
+  withSafeWritablePaths,
+} from './path-allowlist';
 import { createRegisteredSequencePackagePublicationContext } from '../sequence-package-registry-publication';
 import { acquireQuickLookRendererMutationLease } from '../workspace-git';
 import {
@@ -64,9 +72,13 @@ import {
   assertTextFileAtomicWriteInput,
   type TextFileAtomicWriteInput,
 } from '../../shared/text-file-atomic';
-import { recoverNativeCatalogRecordPublications } from '../native-catalog-record-mutations';
+import {
+  recoverNativeCatalogRecordPublications,
+  recoverNativeCatalogRecordsWithDatabaseFence,
+} from '../native-catalog-record-mutations';
 import {
   assertCommittedDatabaseReadAllowed,
+  trackRendererWorkspaceMutation,
   withRendererDatabaseStatement,
 } from '../workspace-sync-database-fence';
 import { FileWatchConsumers } from './file-watch-consumers';
@@ -98,6 +110,7 @@ import { withRecoveredSequencePackageMutationInMain } from '../sequence-package-
 import { publishSequenceAlignmentHistoryInMain } from '../sequence-package-evidence-publication';
 import type { PublishSequenceAlignmentHistoryRequest } from '../../shared/sequence-package-evidence';
 import { fsContract } from '../../shared/ipc/fs.contract';
+import type { FileDocumentSnapshot } from '../../shared/file-document';
 
 export function registerFilesystemHandlers(): void {
   const sequenceDocumentSubscribers = new Map<
@@ -116,8 +129,17 @@ export function registerFilesystemHandlers(): void {
   });
   const fileDocumentSubscribers = new Map<
     number,
-    { sender: Electron.WebContents; paths: Set<string> }
+    { sender: Electron.WebContents; paths: Set<string>; ids: Map<string, string> }
   >();
+  const enrollFileDocument = (sender: Electron.WebContents, snapshot: FileDocumentSnapshot) => {
+    let subscription = fileDocumentSubscribers.get(sender.id);
+    if (!subscription) {
+      subscription = { sender, paths: new Set(), ids: new Map() };
+      fileDocumentSubscribers.set(sender.id, subscription);
+    }
+    subscription.paths.add(snapshot.path);
+    subscription.ids.set(snapshot.documentId, snapshot.path);
+  };
   const dirtyDocumentSubscribers = new Map<number, Electron.WebContents>();
   nativeDocuments.fileDocuments.subscribe((snapshot) => {
     for (const [id, sender] of dirtyDocumentSubscribers) {
@@ -129,8 +151,13 @@ export function registerFilesystemHandlers(): void {
         fileDocumentSubscribers.delete(id);
         continue;
       }
-      if (subscription.paths.has(snapshot.path))
+      if (subscription.paths.has(snapshot.path) || subscription.ids.has(snapshot.documentId)) {
+        const previousPath = subscription.ids.get(snapshot.documentId);
+        if (previousPath && previousPath !== snapshot.path) subscription.paths.delete(previousPath);
+        subscription.ids.set(snapshot.documentId, snapshot.path);
+        subscription.paths.add(snapshot.path);
         sendRendererIpc(subscription.sender, 'fs:fileDocumentChanged', snapshot);
+      }
     }
   });
   const pendingMutationWaits = new WeakMap<Electron.WebContents, Map<string, AbortController>>();
@@ -162,32 +189,42 @@ export function registerFilesystemHandlers(): void {
           );
         }
         const workspaceRoot = await assertSafePath(input.workspaceRoot);
-        const { getDb } = await import('./database');
+        const targetPath = await withSafeWritablePath(input.path, async (path) => path);
         const db = getDb();
         assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
-        return await withSafeWritablePath(input.path, (path) =>
-          withDeclaredRendererFilesystemMutation({
-            fileWrite: true,
-            db,
-            ownerId: event.sender.id,
-            workspaceRoot,
-            mutationPaths: [path],
-            mutationToken: input.mutationToken,
-            operation: async () => {
+        return await withDeclaredRendererFilesystemMutation({
+          fileWrite: true,
+          db,
+          ownerId: event.sender.id,
+          workspaceRoot,
+          mutationPaths: [targetPath],
+          mutationToken: input.mutationToken,
+          operation: () =>
+            withSafeWritablePath(input.path, async (path) => {
               assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
               return {
                 ok: true as const,
-                result: await writeWorkspaceBinaryFileAtomicInMain(
-                  { ...input, workspaceRoot, path },
+                result: await writeWithBoundFileRetention(
+                  db,
                   {
-                    beforePublish: () =>
-                      assertWorkspaceContentPublicationWritable(db, event, workspaceRoot),
-                  }
+                    path,
+                    content: input.content,
+                    workspaceRoot,
+                  },
+                  (mark) =>
+                    writeWorkspaceBinaryFileAtomicInMain(
+                      { ...input, workspaceRoot, path },
+                      {
+                        beforePublish: (staged) => {
+                          assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
+                          mark(staged);
+                        },
+                      }
+                    )
                 ),
               };
-            },
-          })
-        );
+            }),
+        });
       } catch (error) {
         return serializeWorkspaceTextFileAtomicWriteFailure(error);
       }
@@ -199,32 +236,43 @@ export function registerFilesystemHandlers(): void {
     async (event, input: WorkspaceTextFileAtomicWriteInput) => {
       try {
         const workspaceRoot = await assertSafePath(input.workspaceRoot);
-        const { getDb } = await import('./database');
+        const targetPath = await withSafeWritablePath(input.path, async (path) => path);
         const db = getDb();
         const assertCurrent = () =>
           assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
         assertCurrent();
-        return await withSafeWritablePath(input.path, (path) =>
-          withDeclaredRendererFilesystemMutation({
-            fileWrite: true,
-            db,
-            ownerId: event.sender.id,
-            workspaceRoot,
-            mutationPaths: [path],
-            mutationToken: input.mutationToken,
-            operation: async () => {
+        return await withDeclaredRendererFilesystemMutation({
+          fileWrite: true,
+          db,
+          ownerId: event.sender.id,
+          workspaceRoot,
+          mutationPaths: [targetPath],
+          mutationToken: input.mutationToken,
+          operation: () =>
+            withSafeWritablePath(input.path, async (path) => {
               assertCurrent();
               const write = () =>
-                writeWorkspaceTextFileAtomicInMain(
-                  { ...input, workspaceRoot, path },
+                writeWithBoundFileRetention(
+                  db,
                   {
-                    beforePublish: () => {
-                      assertCurrent();
-                      withRendererDatabaseStatement(db, event.sender, () =>
-                        assertEnrolledPrimerPathMutationAllowed(db, [path])
-                      );
-                    },
-                  }
+                    path,
+                    content: input.content,
+                    workspaceRoot,
+                    expectedSha256: input.expectedContentHash,
+                  },
+                  (mark) =>
+                    writeWorkspaceTextFileAtomicInMain(
+                      { ...input, workspaceRoot, path },
+                      {
+                        beforePublish: (staged) => {
+                          assertCurrent();
+                          withRendererDatabaseStatement(db, event.sender, () =>
+                            assertEnrolledPrimerPathMutationAllowed(db, [path])
+                          );
+                          mark(staged);
+                        },
+                      }
+                    )
                 );
               const sequencePackageRoot = packageRootForLockedSequenceMarkerReplace(
                 workspaceRoot,
@@ -246,123 +294,137 @@ export function registerFilesystemHandlers(): void {
                     )
                   : await write(),
               };
-            },
-          })
-        );
+            }),
+        });
       } catch (error) {
         return serializeWorkspaceTextFileAtomicWriteFailure(error);
       }
     }
   );
 
-  mainIpc.handle(
-    'fs:publishNotebookPackageV2',
-    async (event, input: SerializablePublishNotebookPackageInput) => {
+  handleGroup(fsPackagesContract, {
+    publishNotebookPackageV2InMain: async (
+      event,
+      input: SerializablePublishNotebookPackageInput
+    ) => {
       const workspaceRoot = await assertSafePath(input.workspaceRoot, { requireAbsolute: true });
-      const { getDb } = await import('./database');
+      const packageRoot = await withSafeWritablePath(input.packageRoot, async (path) => path);
       const db = getDb();
       assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
-      return withSafeWritablePath(input.packageRoot, (packageRoot) =>
-        withDeclaredRendererFilesystemMutation({
-          fileWrite: true,
-          db,
-          ownerId: event.sender.id,
-          workspaceRoot,
-          mutationPaths: [packageRoot],
-          mutationToken: input.mutationToken,
-          operation: async () => {
+      return withDeclaredRendererFilesystemMutation({
+        fileWrite: true,
+        db,
+        ownerId: event.sender.id,
+        workspaceRoot,
+        mutationPaths: [packageRoot],
+        mutationToken: input.mutationToken,
+        operation: () =>
+          withSafeWritablePath(input.packageRoot, async (lockedPackageRoot) => {
             assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
-            return publishNotebookPackageV2InMain({ ...input, workspaceRoot, packageRoot }, () =>
-              assertWorkspaceContentPublicationWritable(db, event, workspaceRoot)
+            return publishNotebookPackageV2InMain(
+              { ...input, workspaceRoot, packageRoot: lockedPackageRoot },
+              () => assertWorkspaceContentPublicationWritable(db, event, workspaceRoot),
+              getDb()
             );
-          },
-        })
-      );
-    }
-  );
-
-  mainIpc.handle(
-    'fs:migrateNotebookPackageAtPath',
-    async (event, input: MigrateNotebookPackageAtPathInput) => {
-      const workspaceRoot = await assertSafePath(input.workspaceRoot, { requireAbsolute: true });
-      const { getDb } = await import('./database');
-      return withSafeWritablePath(
-        input.packageRoot,
-        (packageRoot) =>
-          withDeclaredRendererFilesystemMutation({
-            fileWrite: true,
-            db: getDb(),
-            ownerId: event.sender.id,
-            workspaceRoot,
-            mutationPaths: [packageRoot],
-            mutationToken: input.mutationToken,
-            operation: () =>
-              migrateNotebookPackageAtPathInMain({ ...input, workspaceRoot, packageRoot }),
           }),
-        { requireAbsolute: true }
-      );
-    }
-  );
-
-  mainIpc.handle(
-    'fs:prepareNotebookPackageRename',
-    async (event, input: Omit<PrepareNotebookPackageRenameInput, 'now'>) => {
+      });
+    },
+    migrateNotebookPackageAtPathInMain: async (
+      event,
+      input: MigrateNotebookPackageAtPathInput
+    ) => {
       const workspaceRoot = await assertSafePath(input.workspaceRoot, { requireAbsolute: true });
-      const { getDb } = await import('./database');
+      const packageRoot = await withSafeWritablePath(input.packageRoot, async (path) => path, {
+        requireAbsolute: true,
+      });
+      return withDeclaredRendererFilesystemMutation({
+        fileWrite: true,
+        db: getDb(),
+        ownerId: event.sender.id,
+        workspaceRoot,
+        mutationPaths: [packageRoot],
+        mutationToken: input.mutationToken,
+        operation: () =>
+          withSafeWritablePath(
+            input.packageRoot,
+            (lockedPackageRoot) =>
+              migrateNotebookPackageAtPathInMain(
+                { ...input, workspaceRoot, packageRoot: lockedPackageRoot },
+                getDb()
+              ),
+            { requireAbsolute: true }
+          ),
+      });
+    },
+    prepareNotebookPackageRenameInMain: async (
+      event,
+      input: Omit<PrepareNotebookPackageRenameInput, 'now'>
+    ) => {
+      const workspaceRoot = await assertSafePath(input.workspaceRoot, { requireAbsolute: true });
+      const [packageRoot, nextPackageRoot] = await withSafeWritablePaths(
+        [{ path: input.packageRoot }, { path: input.nextPackageRoot }],
+        async (paths) => paths
+      );
       const db = getDb();
       assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
-      return withSafeWritablePaths(
-        [{ path: input.packageRoot }, { path: input.nextPackageRoot }],
-        ([packageRoot, nextPackageRoot]) =>
-          withDeclaredRendererFilesystemMutation({
-            fileWrite: true,
-            db,
-            ownerId: event.sender.id,
-            workspaceRoot,
-            mutationPaths: [packageRoot, nextPackageRoot],
-            mutationToken: input.mutationToken,
-            operation: async () => {
+      return withDeclaredRendererFilesystemMutation({
+        fileWrite: true,
+        db,
+        ownerId: event.sender.id,
+        workspaceRoot,
+        mutationPaths: [packageRoot, nextPackageRoot],
+        mutationToken: input.mutationToken,
+        operation: () =>
+          withSafeWritablePaths(
+            [{ path: input.packageRoot }, { path: input.nextPackageRoot }],
+            async ([lockedPackageRoot, lockedNextPackageRoot]) => {
               assertWorkspaceContentPublicationWritable(db, event, workspaceRoot);
               return prepareNotebookPackageRenameInMain(
-                { ...input, workspaceRoot, packageRoot, nextPackageRoot },
-                () => assertWorkspaceContentPublicationWritable(db, event, workspaceRoot)
+                {
+                  ...input,
+                  workspaceRoot,
+                  packageRoot: lockedPackageRoot,
+                  nextPackageRoot: lockedNextPackageRoot,
+                },
+                () => assertWorkspaceContentPublicationWritable(db, event, workspaceRoot),
+                getDb()
               );
-            },
-          })
-      );
-    }
-  );
-
-  mainIpc.handle(
-    'fs:recoverNotebookPackageRenameIfNeeded',
-    async (event, input: RecoverNotebookPackageRenameInput) => {
+            }
+          ),
+      });
+    },
+    recoverNotebookPackageRenameIfNeededInMain: async (
+      event,
+      input: RecoverNotebookPackageRenameInput
+    ) => {
       const workspaceRoot = await assertSafePath(input.workspaceRoot, { requireAbsolute: true });
-      const { getDb } = await import('./database');
-      return withSafeWritablePath(
-        input.packageRoot,
-        (packageRoot) =>
-          withDeclaredRendererFilesystemMutation({
-            fileWrite: true,
-            db: getDb(),
-            ownerId: event.sender.id,
-            workspaceRoot,
-            mutationPaths: [packageRoot],
-            mutationToken: input.mutationToken,
-            operation: () =>
-              recoverNotebookPackageRenameIfNeededInMain({
-                ...input,
-                workspaceRoot,
-                packageRoot,
-              }),
-          }),
-        { requireAbsolute: true }
-      );
-    }
-  );
-
-  mainIpc.handle(
-    'fs:packageSequenceFile',
-    async (
+      const packageRoot = await withSafeWritablePath(input.packageRoot, async (path) => path, {
+        requireAbsolute: true,
+      });
+      return withDeclaredRendererFilesystemMutation({
+        fileWrite: true,
+        db: getDb(),
+        ownerId: event.sender.id,
+        workspaceRoot,
+        mutationPaths: [packageRoot],
+        mutationToken: input.mutationToken,
+        operation: () =>
+          withSafeWritablePath(
+            input.packageRoot,
+            (lockedPackageRoot) =>
+              recoverNotebookPackageRenameIfNeededInMain(
+                {
+                  ...input,
+                  workspaceRoot,
+                  packageRoot: lockedPackageRoot,
+                },
+                getDb()
+              ),
+            { requireAbsolute: true }
+          ),
+      });
+    },
+    packageSequenceFile: async (
       event,
       filePath: string,
       options?: {
@@ -372,10 +434,6 @@ export function registerFilesystemHandlers(): void {
     ) => {
       const safeFilePath = await assertSafePath(filePath);
 
-      const { assertInsideKnownWorkspace, assertSameKnownWorkspaceRoot } =
-        await import('../workspace-git/known-workspace-scope');
-      const { getDb } = await import('./database');
-      const { managedRootDir } = await import('./workspace-git');
       const workspaceScope = {
         db: getDb(),
         managedRootDir: managedRootDir(),
@@ -391,33 +449,28 @@ export function registerFilesystemHandlers(): void {
         );
         assertSameKnownWorkspaceRoot(sourceWorkspaceRoot, overwriteWorkspaceRoot);
       }
-      return withSafeWritablePath(sourceWorkspaceRoot, async () => {
-        const { materializeImportedSequencePackages } =
-          await import('../workspace-git/sequence-package-import');
-        return withWorkspaceMutation(sourceWorkspaceRoot, async () => {
+      await withSafeWritablePath(sourceWorkspaceRoot, async () => undefined);
+      return withWorkspaceMutation(sourceWorkspaceRoot, () =>
+        withSafeWritablePath(sourceWorkspaceRoot, async () => {
           await assertUnversionedRendererFilesystemMutationAllowed(
             workspaceScope.db,
             event.sender.id,
             [safeFilePath, ...(safeOverwritePackageRoot ? [safeOverwritePackageRoot] : [])]
           );
-          const sourceIdentity = options?.requireConverted
-            ? await stat(safeFilePath, { bigint: true })
-            : null;
+          if (safeOverwritePackageRoot)
+            await retainSequencePackage(workspaceScope.db, {
+              workspaceRoot: sourceWorkspaceRoot,
+              packageRoot: safeOverwritePackageRoot,
+            });
           const result = await materializeImportedSequencePackages(safeFilePath, undefined, {
             overwritePackageRoot: safeOverwritePackageRoot,
           });
+          for (const pkg of result.packages)
+            await retainSequencePackage(workspaceScope.db, {
+              workspaceRoot: sourceWorkspaceRoot,
+              packageRoot: pkg.packageRoot,
+            });
           if (options?.requireConverted && !result.converted) {
-            const currentIdentity = await stat(safeFilePath, { bigint: true }).catch(() => null);
-            const isSameSource =
-              currentIdentity !== null &&
-              sourceIdentity !== null &&
-              currentIdentity.dev === sourceIdentity.dev &&
-              currentIdentity.ino === sourceIdentity.ino &&
-              currentIdentity.size === sourceIdentity.size &&
-              currentIdentity.mtimeNs === sourceIdentity.mtimeNs;
-            if (isSameSource) {
-              await rm(safeFilePath);
-            }
             throw new Error(
               `SEQUENCE_PACKAGE_REQUIRED: ${
                 result.skippedReason ??
@@ -431,117 +484,102 @@ export function registerFilesystemHandlers(): void {
             converted: result.converted,
             skippedReason: result.skippedReason ?? null,
           };
-        });
-      });
-    }
-  );
-
-  mainIpc.handle(
-    'fs:createPackageScratch',
-    async (event, packageRoot: string, mutationToken?: string) => {
+        })
+      );
+    },
+    createPackageScratch: async (event, packageRoot: string, mutationToken?: string) => {
       const rendererGeneration = mutationRendererLifecycle.register(event.sender);
       const assertRendererCurrent = (): void =>
         mutationRendererLifecycle.assertCurrent(event.sender, rendererGeneration);
-      return withSafeWritablePath(
-        packageRoot,
-        async (safePackageRoot) => {
-          const { assertInsideKnownWorkspace } =
-            await import('../workspace-git/known-workspace-scope');
-          const { assertExistingPlasmidPackageRoot } =
-            await import('../workspace-git/sequence-package-import');
-          const { getDb } = await import('./database');
-          const { managedRootDir } = await import('./workspace-git');
-          const workspaceRoot = await assertInsideKnownWorkspace(safePackageRoot, {
-            db: getDb(),
-            managedRootDir: managedRootDir(),
-          });
+      const safePackageRoot = await withSafeWritablePath(packageRoot, async (path) => path, {
+        requireAbsolute: true,
+        errorPrefix: 'fs:createPackageScratch',
+      });
+      const workspaceRoot = await assertInsideKnownWorkspace(safePackageRoot, {
+        db: getDb(),
+        managedRootDir: managedRootDir(),
+      });
 
-          let packageExists = true;
-          let authorizedExistingMembers: string[] | undefined;
-          try {
-            await lstat(safePackageRoot);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-            packageExists = false;
-          }
-          if (packageExists) {
-            authorizedExistingMembers = await assertExistingPlasmidPackageRoot(safePackageRoot);
-          }
-          const ownerId = event.sender.id;
-          const rootIdentity = workspaceMutationRootIdentity(workspaceRoot);
-          const releaseQuickLookMutation = acquireQuickLookRendererMutationLease([safePackageRoot]);
-          let releaseWorkspaceMutation: (() => void) | undefined;
-          try {
-            assertRendererCurrent();
-            if (mutationToken) {
-              const reentryToken = workspaceMutationCapabilities.issueReentry(
-                mutationToken,
-                ownerId,
-                rootIdentity
-              );
-              if (!reentryToken) throw new Error('WORKSPACE_MUTATION_PARENT_TOKEN_INVALID');
-              releaseWorkspaceMutation = () => {
-                workspaceMutationCapabilities.release(reentryToken, ownerId);
-              };
-            } else {
-              releaseWorkspaceMutation = await acquireWorkspaceMutationShared(rootIdentity);
-            }
-            await assertUnversionedRendererFilesystemMutationAllowed(getDb(), ownerId, [
-              safePackageRoot,
-            ]);
-            let released = false;
-            const releaseMutation = (): void => {
-              if (released) return;
-              released = true;
-              releaseWorkspaceMutation?.();
-              releaseQuickLookMutation();
-            };
-            const leases = await packageScratchCapabilities.issue(safePackageRoot, ownerId, {
-              assertOwnerCurrent: assertRendererCurrent,
-              authorizedExistingMembers,
-              mutationRelease: releaseMutation,
-              recovery: createPackageScratchRecoveryCallbacks(
-                getDb(),
-                workspaceRoot,
-                safePackageRoot
-              ),
-            });
-            return leases;
-          } catch (error) {
-            releaseWorkspaceMutation?.();
-            releaseQuickLookMutation();
-            throw error;
-          }
-        },
-        {
-          requireAbsolute: true,
-          errorPrefix: 'fs:createPackageScratch',
+      let packageExists = true;
+      let authorizedExistingMembers: string[] | undefined;
+      try {
+        await lstat(safePackageRoot);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        packageExists = false;
+      }
+      if (packageExists) {
+        authorizedExistingMembers = await assertExistingPlasmidPackageRoot(safePackageRoot);
+      }
+      const ownerId = event.sender.id;
+      const rootIdentity = workspaceMutationRootIdentity(workspaceRoot);
+      let releaseWorkspaceMutation: (() => void) | undefined;
+      let releaseQuickLookMutation: (() => void) | undefined;
+      try {
+        assertRendererCurrent();
+        if (mutationToken) {
+          const reentryToken = workspaceMutationCapabilities.issueReentry(
+            mutationToken,
+            ownerId,
+            rootIdentity
+          );
+          if (!reentryToken) throw new Error('WORKSPACE_MUTATION_PARENT_TOKEN_INVALID');
+          releaseWorkspaceMutation = () => {
+            workspaceMutationCapabilities.release(reentryToken, ownerId);
+          };
+        } else {
+          releaseWorkspaceMutation = await acquireWorkspaceMutationShared(rootIdentity);
         }
+        assertRendererCurrent();
+        releaseQuickLookMutation = acquireQuickLookRendererMutationLease([safePackageRoot]);
+        await assertUnversionedRendererFilesystemMutationAllowed(getDb(), ownerId, [
+          safePackageRoot,
+        ]);
+        let released = false;
+        const releaseMutation = (): void => {
+          if (released) return;
+          released = true;
+          releaseQuickLookMutation?.();
+          releaseWorkspaceMutation?.();
+        };
+        const leases = await packageScratchCapabilities.issue(safePackageRoot, ownerId, {
+          assertOwnerCurrent: assertRendererCurrent,
+          authorizedExistingMembers,
+          mutationRelease: releaseMutation,
+          recovery: createPackageScratchRecoveryCallbacks(
+            getDb(),
+            workspaceRoot,
+            safePackageRoot
+          ),
+        });
+        return leases;
+      } catch (error) {
+        releaseQuickLookMutation?.();
+        releaseWorkspaceMutation?.();
+        throw error;
+      }
+    },
+    removePackageScratch: async (event, cleanupToken: string) => {
+      const mutationPath = packageScratchCapabilities.mutationPathForOwnedLease(
+        cleanupToken,
+        event.sender.id
       );
-    }
-  );
-
-  mainIpc.handle('fs:removePackageScratch', async (event, cleanupToken: string) => {
-    const mutationPath = packageScratchCapabilities.mutationPathForOwnedLease(
-      cleanupToken,
-      event.sender.id
-    );
-    return withSafeWritablePath(mutationPath, async () => {
-      const { getDb } = await import('./database');
-      await assertUnversionedRendererFilesystemMutationAllowed(getDb(), event.sender.id, [
-        mutationPath,
-      ]);
-      return packageScratchCapabilities.remove(cleanupToken, event.sender.id);
-    });
-  });
-
-  mainIpc.handle(
-    'fs:renamePackageScratchMember',
-    async (event, cleanupToken: string, oldPath: string, newPath: string) => {
+      return withSafeWritablePath(mutationPath, async () => {
+        await assertUnversionedRendererFilesystemMutationAllowed(getDb(), event.sender.id, [
+          mutationPath,
+        ]);
+        return packageScratchCapabilities.remove(cleanupToken, event.sender.id);
+      });
+    },
+    renamePackageScratchMember: async (
+      event,
+      cleanupToken: string,
+      oldPath: string,
+      newPath: string
+    ) => {
       return withSafeWritablePaths(
         [{ path: oldPath }, { path: newPath }],
         async ([safeOldPath, safeNewPath]) => {
-          const { getDb } = await import('./database');
           await assertUnversionedRendererFilesystemMutationAllowed(getDb(), event.sender.id, [
             safeOldPath,
             safeNewPath,
@@ -554,12 +592,14 @@ export function registerFilesystemHandlers(): void {
           );
         }
       );
-    }
-  );
+    },
+  });
 
-  mainIpc.handle('fs:convertFileSrc', async (_event, filePath: string) => {
-    await assertSafePath(filePath);
-    return `file://${filePath}`;
+  handleGroup(convertFileSrcContract, {
+    convertFileSrc: async (_event, filePath: string) => {
+      await assertSafePath(filePath);
+      return `file://${filePath}`;
+    },
   });
 
   const activeWatchers = new Map<string, FSWatcher>();
@@ -608,7 +648,6 @@ export function registerFilesystemHandlers(): void {
     appendProjectMemoryEvent: async (event, input) => {
       const generation = mutationRendererLifecycle.register(event.sender);
       const workspaceRoot = await assertSafePath(input.workspaceRoot, { requireAbsolute: true });
-      const { getDb } = await import('./database');
       const db = getDb();
       const assertCurrent = () => {
         mutationRendererLifecycle.assertCurrent(event.sender, generation);
@@ -658,16 +697,60 @@ export function registerFilesystemHandlers(): void {
     settleDirtyDocuments: (_event, request) => nativeDocuments.settleDirtyDocuments(request),
     fileDocument: async (event, request) => {
       const snapshot = await nativeDocuments.fileDocuments.execute(request, 'renderer');
-      let subscription = fileDocumentSubscribers.get(event.sender.id);
-      if (!subscription) {
-        subscription = { sender: event.sender, paths: new Set() };
-        fileDocumentSubscribers.set(event.sender.id, subscription);
-      }
-      subscription.paths.add(snapshot.path);
+      enrollFileDocument(event.sender, snapshot);
       return snapshot;
     },
+    tableDocument: async (event, command) => {
+      if (
+        command.kind !== 'resolve' &&
+        command.kind !== 'open' &&
+        command.kind !== 'list-promotions'
+      )
+        await nativeDocuments.flushFileDocumentClients();
+      const result = await nativeDocuments.tableDocuments.execute(command);
+      if (result.kind === 'promoted' && result.table.owner.kind === 'file') {
+        try {
+          if (!event.sender.isDestroyed()) {
+            const snapshot = await nativeDocuments.fileDocuments.execute(
+              {
+                target: { documentId: result.table.owner.documentId },
+                operation: {
+                  kind: 'inspect',
+                  offset: 0,
+                  limit: 2000,
+                  rowOffset: 0,
+                  rowLimit: 20,
+                  columnOffset: 0,
+                  columnLimit: 20,
+                },
+              },
+              'renderer'
+            );
+            if (
+              !snapshot.ready ||
+              snapshot.documentId !== result.table.owner.documentId ||
+              snapshot.tableDocument?.id !== result.table.tableId ||
+              snapshot.tableDocument.status !== 'active'
+            )
+              throw new Error('The completed table activation has no verified native snapshot.');
+            if (!event.sender.isDestroyed()) {
+              enrollFileDocument(event.sender, snapshot);
+              sendRendererIpc(event.sender, 'fs:fileDocumentChanged', snapshot);
+            }
+          }
+        } catch (error) {
+          try {
+            console.error(
+              '[filesystem] Completed table activation could not be delivered:',
+              { tableId: result.table.tableId, promotionId: result.promotionId },
+              error
+            );
+          } catch {}
+        }
+      }
+      return result;
+    },
     canonicalPath: async (_event, path: string) => {
-      const { getDb } = await import('./database');
       return resolveRegisteredProjectPath(path, {
         db: getDb(),
         admit: (candidate) =>
@@ -704,11 +787,9 @@ export function registerFilesystemHandlers(): void {
         requireAbsolute: true,
         errorPrefix: 'fs:beginWorkspaceMutation',
       });
-      const { assertInsideKnownWorkspace } = await import('../workspace-git/known-workspace-scope');
-      const { getDb } = await import('./database');
-      const { managedRootDir } = await import('./workspace-git');
+      const db = getDb();
       const knownRoot = await assertInsideKnownWorkspace(workspaceRoot, {
-        db: getDb(),
+        db,
         managedRootDir: managedRootDir(),
       });
       assertRendererCurrent();
@@ -747,21 +828,30 @@ export function registerFilesystemHandlers(): void {
       } else {
         releaseMutation = await acquireWorkspaceMutationShared(rootIdentity);
       }
+      const finishForeground = trackRendererWorkspaceMutation(db);
+      const release = () => {
+        releaseMutation();
+        finishForeground();
+      };
       try {
         assertRendererCurrent();
         await assertWorkspaceMigrationActionsSettled(knownRoot);
-        await recoverNativeCatalogRecordPublications({
-          db: getDb(),
-          workspacePath: knownRoot,
-          runDatabase: (operation) => {
-            assertRendererCurrent();
-            return withRendererDatabaseStatement(getDb(), event.sender, operation);
-          },
-        });
+        if (waitForAvailability && !db.inTransaction) {
+          await recoverNativeCatalogRecordsWithDatabaseFence(db, knownRoot, assertRendererCurrent);
+        } else {
+          await recoverNativeCatalogRecordPublications({
+            db,
+            workspacePath: knownRoot,
+            runDatabase: (operation) => {
+              assertRendererCurrent();
+              return withRendererDatabaseStatement(db, event.sender, operation);
+            },
+          });
+        }
         assertRendererCurrent();
-        return workspaceMutationCapabilities.issue(event.sender.id, rootIdentity, releaseMutation);
+        return workspaceMutationCapabilities.issue(event.sender.id, rootIdentity, release);
       } catch (error) {
-        releaseMutation();
+        release();
         throw error;
       }
     },
@@ -844,35 +934,50 @@ export function registerFilesystemHandlers(): void {
       mutationToken?: string
     ) => {
       return packageScratchCapabilities.runTrackedMutation([path], event.sender.id, async () => {
-        return withSafeWritablePath(path, (safePath) =>
-          withKnownWorkspaceMutation(
-            event.sender.id,
-            [safePath],
-            async (assertCurrent) => {
-              packageScratchCapabilities.validateGeneratedWrite(safePath, event.sender.id, {
-                content,
-                append: options?.append,
-              });
-              try {
-                const leaf = await lstat(safePath);
-                if (leaf.isSymbolicLink()) {
-                  throw new Error(
-                    `[fs:writeTextFile] Refusing to write through a symbolic link: ${safePath}`
-                  );
+        const candidatePath = await withSafeWritablePath(path, async (resolved) => resolved);
+        return withKnownWorkspaceMutation(
+          event.sender.id,
+          [candidatePath],
+          (assertCurrent) => {
+            return withSafeWritablePath(path, (safePath) =>
+              (async () => {
+                packageScratchCapabilities.validateGeneratedWrite(safePath, event.sender.id, {
+                  content,
+                  append: options?.append,
+                });
+                try {
+                  const leaf = await lstat(safePath);
+                  if (leaf.isSymbolicLink()) {
+                    throw new Error(
+                      `[fs:writeTextFile] Refusing to write through a symbolic link: ${safePath}`
+                    );
+                  }
+                } catch (error) {
+                  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
                 }
-              } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-              }
-              assertCurrent();
-              if (options?.append) {
-                await writeFile(safePath, content, { encoding: 'utf-8', flag: 'a' });
-              } else {
-                await writeFile(safePath, content, 'utf-8');
-              }
-              packageScratchCapabilities.recordGeneratedWrite(safePath, event.sender.id);
-            },
-            mutationToken
-          )
+                assertCurrent();
+                await writeWithBoundFileRetention(
+                  getDb(),
+                  {
+                    path: safePath,
+                    content,
+                    append: options?.append,
+                    publishRetained: assertCurrent,
+                  },
+                  async () => {
+                    assertCurrent();
+                    if (options?.append) {
+                      await writeFile(safePath, content, { encoding: 'utf-8', flag: 'a' });
+                    } else {
+                      await writeFile(safePath, content, 'utf-8');
+                    }
+                  }
+                );
+                packageScratchCapabilities.recordGeneratedWrite(safePath, event.sender.id);
+              })()
+            );
+          },
+          mutationToken
         );
       });
     },
@@ -881,22 +986,42 @@ export function registerFilesystemHandlers(): void {
       return packageScratchCapabilities.runTrackedMutation(
         [input.path],
         event.sender.id,
-        async () =>
-          withSafeWritablePath(
+        async () => {
+          const candidatePath = await withSafeWritablePath(
             input.path,
-            (path) =>
-              withKnownWorkspaceMutation(event.sender.id, [path], async (assertCurrent) => {
+            async (resolved) => resolved,
+            {
+              requireAbsolute: true,
+              errorPrefix: 'fs:writeTextFileAtomic',
+            }
+          );
+          return withKnownWorkspaceMutation(event.sender.id, [candidatePath], (assertCurrent) =>
+            withSafeWritablePath(
+              input.path,
+              async (path) => {
                 packageScratchCapabilities.validateGeneratedWrite(path, event.sender.id, {
                   content: input.content,
                 });
-                await writeTextFileAtomicInMain(
-                  { ...input, path },
-                  { beforePublish: assertCurrent }
+                await writeWithBoundFileRetention(
+                  getDb(),
+                  { path, content: input.content },
+                  (mark) =>
+                    writeTextFileAtomicInMain(
+                      { ...input, path },
+                      {
+                        beforePublish: (staged) => {
+                          assertCurrent();
+                          mark(staged);
+                        },
+                      }
+                    )
                 );
                 packageScratchCapabilities.recordGeneratedWrite(path, event.sender.id);
-              }),
-            { requireAbsolute: true, errorPrefix: 'fs:writeTextFileAtomic' }
-          )
+              },
+              { requireAbsolute: true, errorPrefix: 'fs:writeTextFileAtomic' }
+            )
+          );
+        }
       );
     },
     ...sequencePackageFilesystemHandlers,
@@ -913,8 +1038,12 @@ export function registerFilesystemHandlers(): void {
       return contentHashInMain(input);
     },
     readDir: async (_event, dirPath: string) => {
-      await assertSafePath(dirPath);
-      const entries = await readdir(dirPath, { withFileTypes: true });
+      const canonicalDir = await assertSafePath(dirPath);
+      const canonicalUserData = await resolveCanonicalPath(app.getPath('userData'));
+      if (canonicalDir === canonicalUserData) {
+        throw new Error(`Path access denied: ${canonicalDir}`);
+      }
+      const entries = await readdir(canonicalDir, { withFileTypes: true });
       return entries.map((entry) => ({
         name: entry.name,
         isDirectory: entry.isDirectory(),
@@ -928,15 +1057,15 @@ export function registerFilesystemHandlers(): void {
       mutationToken?: string
     ) => {
       await packageScratchCapabilities.runTrackedMutation([path], event.sender.id, async () => {
-        await withSafeWritablePath(path, (safePath) =>
-          withKnownWorkspaceMutation(
-            event.sender.id,
-            [safePath],
-            async () => {
+        const candidatePath = await withSafeWritablePath(path, async (resolved) => resolved);
+        await withKnownWorkspaceMutation(
+          event.sender.id,
+          [candidatePath],
+          () =>
+            withSafeWritablePath(path, async (safePath) => {
               await mkdir(safePath, { recursive: options?.recursive ?? false });
-            },
-            mutationToken
-          )
+            }),
+          mutationToken
         );
       });
     },
@@ -970,127 +1099,123 @@ export function registerFilesystemHandlers(): void {
       }
     },
     rename: async (event, oldPath: string, newPath: string, mutationToken?: string) => {
-      return withSafeWritablePaths(
+      const [safeOldPath, safeNewPath] = await withSafeWritablePaths(
         [{ path: oldPath }, { path: newPath }],
-        ([safeOldPath, safeNewPath]) => {
-          packageScratchCapabilities.assertGenericMutationAllowed(safeOldPath, safeNewPath);
-          return withKnownWorkspaceMutation(
-            event.sender.id,
-            [safeOldPath, safeNewPath],
-            async (assertCurrent) =>
-              nativeDocuments.fileDocuments.withCleanPaths([safeOldPath, safeNewPath], async () => {
-                const sourceLeaf = await lstat(safeOldPath).catch(
-                  (error: NodeJS.ErrnoException) => {
-                    if (error.code === 'ENOENT') return null;
-                    throw error;
+        async (paths) => paths
+      );
+      packageScratchCapabilities.assertGenericMutationAllowed(safeOldPath, safeNewPath);
+      return withKnownWorkspaceMutation(
+        event.sender.id,
+        [safeOldPath, safeNewPath],
+        (assertCurrent) =>
+          withSafeWritablePaths(
+            [{ path: oldPath }, { path: newPath }],
+            ([safeOldPath, safeNewPath]) =>
+              nativeDocuments.fileDocuments.withCleanPaths(
+                [safeOldPath, safeNewPath],
+                async () => {
+                  const sourceLeaf = await lstat(safeOldPath).catch(
+                    (error: NodeJS.ErrnoException) => {
+                      if (error.code === 'ENOENT') return null;
+                      throw error;
+                    }
+                  );
+                  if (sourceLeaf?.isSymbolicLink()) {
+                    throw new Error(
+                      `[fs:rename] Refusing to rename through a symbolic link: ${safeOldPath}`
+                    );
                   }
-                );
-                if (sourceLeaf?.isSymbolicLink()) {
-                  throw new Error(
-                    `[fs:rename] Refusing to rename through a symbolic link: ${safeOldPath}`
+                  // workspace-entity-move: raw primitive; product callers use workspace:relocateEntityFile.
+                  await nativeDocuments.fileDocuments.assertClean(safeOldPath);
+                  await assertUnversionedRendererFilesystemMutationAllowed(
+                    getDb(),
+                    event.sender.id,
+                    [safeOldPath, safeNewPath]
                   );
+                  assertCurrent();
+                  renamePathWithoutReplacement(safeOldPath, safeNewPath);
+                  try {
+                    await nativeDocuments.fileDocuments.relocate(safeOldPath, safeNewPath);
+                  } catch (error) {
+                    throw new Error(
+                      `FILE_DOCUMENT_BINDING_FAILED: The file moved to ${safeNewPath}, but its document binding could not be retained: ${error instanceof Error ? error.message : String(error)}`
+                    );
+                  }
                 }
-                assertCurrent();
-                // workspace-entity-move: raw primitive; product callers use workspace:relocateEntityFile.
-                await nativeDocuments.fileDocuments.assertClean(safeOldPath);
-                await rename(safeOldPath, safeNewPath);
-                try {
-                  await nativeDocuments.fileDocuments.relocate(safeOldPath, safeNewPath);
-                } catch (error) {
-                  throw new Error(
-                    `FILE_DOCUMENT_BINDING_FAILED: The file moved to ${safeNewPath}, but its document binding could not be retained: ${error instanceof Error ? error.message : String(error)}`
-                  );
-                }
-              }),
-            mutationToken
-          );
-        }
+              )
+          ),
+        mutationToken
       );
     },
     move: async (event, sourcePath: string, destinationDir: string) => {
-      return withSafeWritablePaths(
+      const [safeSourcePath, safeDestinationDir] = await withSafeWritablePaths(
         [{ path: sourcePath }, { path: destinationDir }],
-        ([safeSourcePath, safeDestinationDir]) => {
-          const plan = planMoveIntoDirectory(safeSourcePath, safeDestinationDir);
-          if (!plan.ok) {
-            throw new Error(
-              plan.reason === 'noop'
-                ? 'MOVE_NOOP: the item is already in that folder'
-                : 'MOVE_INTO_SELF: cannot move a folder into itself or a subfolder'
-            );
-          }
-          const { destPath } = plan;
-          packageScratchCapabilities.assertGenericMutationAllowed(
-            safeSourcePath,
-            safeDestinationDir,
-            destPath
-          );
-          return withKnownWorkspaceMutation(
-            event.sender.id,
-            [safeSourcePath, destPath],
-            async (assertCurrent) =>
-              nativeDocuments.fileDocuments.withCleanPaths([safeSourcePath, destPath], async () => {
-                const sourceLeaf = await lstat(safeSourcePath).catch(
-                  (error: NodeJS.ErrnoException) => {
-                    if (error.code === 'ENOENT') return null;
-                    throw error;
-                  }
+        async (paths) => paths
+      );
+      const candidatePlan = planMoveIntoDirectory(safeSourcePath, safeDestinationDir);
+      if (!candidatePlan.ok) {
+        throw new Error(
+          candidatePlan.reason === 'noop'
+            ? 'MOVE_NOOP: the item is already in that folder'
+            : 'MOVE_INTO_SELF: cannot move a folder into itself or a subfolder'
+        );
+      }
+      const { destPath } = candidatePlan;
+      packageScratchCapabilities.assertGenericMutationAllowed(
+        safeSourcePath,
+        safeDestinationDir,
+        destPath
+      );
+      return withKnownWorkspaceMutation(
+        event.sender.id,
+        [safeSourcePath, destPath],
+        (assertCurrent) =>
+          withSafeWritablePaths(
+            [{ path: sourcePath }, { path: destinationDir }],
+            ([safeSourcePath, safeDestinationDir]) => {
+              const plan = planMoveIntoDirectory(safeSourcePath, safeDestinationDir);
+              if (!plan.ok) {
+                throw new Error(
+                  plan.reason === 'noop'
+                    ? 'MOVE_NOOP: the item is already in that folder'
+                    : 'MOVE_INTO_SELF: cannot move a folder into itself or a subfolder'
                 );
-                if (sourceLeaf?.isSymbolicLink()) {
-                  throw new Error(
-                    `[fs:move] Refusing to move through a symbolic link: ${safeSourcePath}`
-                  );
-                }
-                let destExists = false;
-                try {
-                  await access(destPath);
-                  destExists = true;
-                } catch {
-                  destExists = false;
-                }
-                if (destExists) {
-                  throw new Error(
-                    `MOVE_EXISTS: an item named "${basename(destPath)}" already exists in that folder`
-                  );
-                }
-                assertCurrent();
-                try {
-                  // workspace-entity-move: raw primitive with no feature caller or reference-index update.
-                  await rename(safeSourcePath, destPath);
-                } catch (err) {
-                  if ((err as NodeJS.ErrnoException).code === 'EXDEV') {
-                    assertCurrent();
-                    await cp(safeSourcePath, destPath, {
-                      recursive: true,
-                      force: false,
-                      errorOnExist: true,
-                    });
-                    try {
-                      assertCurrent();
-                      await rm(safeSourcePath, { recursive: true, force: true });
-                    } catch (rmErr) {
-                      await rm(destPath, { recursive: true, force: true }).catch(() => {});
-                      throw new Error(
-                        `MOVE_FAILED: copied to the destination but could not remove the original (${
-                          (rmErr as Error).message
-                        })`
-                      );
+              }
+              const { destPath } = plan;
+              return nativeDocuments.fileDocuments.withCleanPaths(
+                [safeSourcePath, destPath],
+                async () => {
+                  const sourceLeaf = await lstat(safeSourcePath).catch(
+                    (error: NodeJS.ErrnoException) => {
+                      if (error.code === 'ENOENT') return null;
+                      throw error;
                     }
-                  } else {
-                    throw err;
-                  }
-                }
-                try {
-                  await nativeDocuments.fileDocuments.relocate(safeSourcePath, destPath);
-                } catch (error) {
-                  throw new Error(
-                    `FILE_DOCUMENT_BINDING_FAILED: The file moved to ${destPath}, but its document binding could not be retained: ${error instanceof Error ? error.message : String(error)}`
                   );
+                  if (sourceLeaf?.isSymbolicLink()) {
+                    throw new Error(
+                      `[fs:move] Refusing to move through a symbolic link: ${safeSourcePath}`
+                    );
+                  }
+                  // workspace-entity-move: raw primitive with no feature caller or reference-index update.
+                  await movePathWithoutReplacement(safeSourcePath, destPath, assertCurrent, () =>
+                    assertUnversionedRendererFilesystemMutationAllowed(
+                      getDb(),
+                      event.sender.id,
+                      [safeSourcePath, destPath]
+                    )
+                  );
+                  try {
+                    await nativeDocuments.fileDocuments.relocate(safeSourcePath, destPath);
+                  } catch (error) {
+                    throw new Error(
+                      `FILE_DOCUMENT_BINDING_FAILED: The file moved to ${destPath}, but its document binding could not be retained: ${error instanceof Error ? error.message : String(error)}`
+                    );
+                  }
+                  return { destPath };
                 }
-                return { destPath };
-              })
-          );
-        }
+              );
+            }
+          )
       );
     },
     watchFile: async (event, filePath: string) => {
@@ -1148,7 +1273,6 @@ export function registerFilesystemHandlers(): void {
     ): Promise<string> => {
       if (!input || typeof input !== 'object' || !input.packageRoot)
         throw new Error('Alignment history request is malformed.');
-      const { getDb } = await import('./database');
       const db = getDb();
       const root = findKnownWorkspaceRoot(db, input.packageRoot);
       if (!root || root !== findKnownWorkspaceRoot(db, input.workspaceRoot))
@@ -1176,7 +1300,6 @@ async function withKnownWorkspaceMutation<T>(
   operation: (assertCurrent: () => void) => Promise<T>,
   mutationToken?: string
 ): Promise<T> {
-  const { getDb } = await import('./database');
   const db = getDb();
   assertCommittedDatabaseReadAllowed(db);
   const roots = [...new Set(paths.map((path) => findKnownWorkspaceRoot(db, path)))].filter(

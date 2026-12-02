@@ -1,3 +1,9 @@
+import {
+  commitSavedFileSource,
+  captureSavedFileMembers,
+  prepareSavedFileSource,
+  recordSavedFilePublicationWitness,
+} from './saved-file-sources';
 import { assertSharedProjectContentWritable } from './shared-project-write-access';
 import { open, readFile } from 'node:fs/promises';
 import {
@@ -10,13 +16,13 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
-import { entitySchemaRevisionContent } from '../shared/entity-schema';
+import { entitySchemaRevisionContent } from '@waypoint/scientific-artifacts/shared/entity-schema';
 import { readEntitySchemaSnapshotInDb } from './entity-schema-snapshot';
 import {
   assertRelationshipSchemaSnapshotsMatchInDb,
   readRelationshipSchemaSnapshotInDb,
 } from './relationship-schema-snapshot';
-import { parseEntityArtifact, serializeEntityArtifact } from '../shared/entity-artifact';
+import { parseEntityArtifact, serializeEntityArtifact } from '@waypoint/scientific-artifacts/shared/entity-artifact';
 import {
   limsEntityFromRow,
   type LimsUpdateEntityInput,
@@ -26,8 +32,8 @@ import {
   type LimsReplaceOutgoingRelationshipsResult,
   type LimsLinkRow,
   limsLinkFromRow,
-} from '../shared/lims';
-import { isEntityRecordArtifactProjection } from '../shared/registry-file-types';
+} from '@waypoint/scientific-artifacts/shared/lims';
+import { isEntityRecordArtifactProjection } from '@waypoint/scientific-artifacts/shared/registry-file-types';
 import { replaceLimsOutgoingRelationshipsInsideTx } from './lims-relationship-projection';
 import { MAX_WORKSPACE_BINARY_WRITE_BYTES } from '../shared/workspace-file-atomic';
 import { getEntityRowById, insertAuditEvent, updateLimsEntityInsideTx } from './lims-engine-core';
@@ -415,6 +421,16 @@ async function mutateLegacyEntityArtifact(request: Mutation): Promise<ArtifactMu
         }
       : {}),
   });
+  const source = { workspaceId: owner.workspaceId, entityId: input.id, path };
+  await captureSavedFileMembers(
+    db,
+    { ...source, members: [{ relativePath: '', bytes: Buffer.from(previousBytes) }] },
+    () => runDatabase(() => {})
+  );
+  const candidate = await prepareSavedFileSource(db, {
+    ...source,
+    members: [{ relativePath: '', bytes: Buffer.from(nextBytes) }],
+  });
   const write = await writeWorkspaceTextFileAtomicInMain(
     {
       workspaceRoot,
@@ -426,7 +442,7 @@ async function mutateLegacyEntityArtifact(request: Mutation): Promise<ArtifactMu
     },
     {
       durable: true,
-      beforePublish: () =>
+      beforePublish: (stagedPath) =>
         runDatabase(() => {
           if (getEntityRowById(db, input.id).event_seq !== input.expectedEventSeq)
             throw new Error('Record changed while saving.');
@@ -441,6 +457,7 @@ async function mutateLegacyEntityArtifact(request: Mutation): Promise<ArtifactMu
                 'Relationship target changed during publication. Reconcile the project before editing.'
               );
           }
+          recordSavedFilePublicationWitness(db, candidate, stagedPath);
         }),
     }
   );
@@ -449,6 +466,7 @@ async function mutateLegacyEntityArtifact(request: Mutation): Promise<ArtifactMu
     result = runDatabase(() =>
       db.transaction(() => {
         const result = applyInsideTx();
+        commitSavedFileSource(db, candidate);
         insertAuditEvent(db, {
           eventType: 'entity_artifact_saved',
           operationId: input.operationId,

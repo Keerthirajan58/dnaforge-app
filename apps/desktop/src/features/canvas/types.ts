@@ -1,16 +1,21 @@
+import type { TableDocumentReference } from '../../shared/table-document-reference';
 import type {
   IndexedGenomeInitialAnnotationMapperPolicy,
   IndexedGenomeTabState,
   IndexedGenomeViewRestoreCommand,
 } from '../../shared/indexed-genome';
-import type { Structure3dAttrs } from '../page/public/embeds/structure3d/types';
+import type { Structure3dAttrs } from '../page/embeds/structure3d/types';
 import type { StructureInspection } from '../structure-drawer/public/inspection-types';
-import type { QuickLookPackageReceipt } from '../../shared/file-association-ipc';
-import type { SequenceDocumentRef } from '../../shared/managed-sequence-document';
+import type { SourceFileView } from '../../shared/external-preview';
+import type {
+  ExternalPreviewReceipt,
+  QuickLookPackageReceipt,
+} from '../../shared/file-association-ipc';
+import type { SequenceDocumentRef } from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 import type { CutSiteDisplayRequest } from '@waypoint/workspace-editor';
 import type { LegacyMigrationFastaRead } from '../../shared/legacy-migration-read';
 import type { FastaKindReadAuthority } from '../../shared/fasta-kind';
-import type { OligoOrderType } from '../primers/public/oligo-order-type';
+import type { OligoOrderType } from '../primers/oligo-order-type';
 
 export type EditableArtifactKind = 'primer' | 'protein' | 'assembly';
 
@@ -24,6 +29,7 @@ export interface ArtifactDocumentContext {
 }
 
 import type { SavedTrackView } from '../../shared/track-view';
+import type { SequenceDataLayerViewSelection } from '../../shared/sequence-data-layer';
 
 import type { TabType } from '../../shared/tab-kind';
 export type MetadataEditorTabType = Extract<TabType, 'sequence' | 'primer'>;
@@ -34,6 +40,8 @@ export {
   quitWorkPhrase,
   type TabType,
 } from '../../shared/tab-kind';
+
+export type { SequenceDataLayerViewSelection } from '../../shared/sequence-data-layer';
 
 export interface TabViewState {
   metadataEditRequestId?: string;
@@ -90,6 +98,8 @@ export interface TabViewState {
 
   sequenceAnnotationColorMode?: string;
 
+  sequenceDataLayerSelection?: SequenceDataLayerViewSelection | null;
+
   scrollPosition?: number | null;
 
   highlightRange?: { start: number; end: number; wraps?: boolean } | null;
@@ -104,6 +114,10 @@ export interface TabViewState {
   } | null;
 
   indexedGenomeViewRestoreCommand?: IndexedGenomeViewRestoreCommand | null;
+  indexedAnnotationDraft?: Pick<
+    IndexedGenomeViewRestoreCommand,
+    'id' | 'annotationPolicy' | 'visibleAnnotationTrackIds' | 'orderedAnnotationTrackIds'
+  >;
 
   sequenceNavigationRequestId?: number | string | null;
 
@@ -131,6 +145,7 @@ export interface Tab {
   id: string;
   type: TabType;
   entityId: string;
+  entityKind?: string;
   label: string;
 
   sourceFileName?: string;
@@ -139,8 +154,17 @@ export interface Tab {
   legacyMigrationRead?: LegacyMigrationFastaRead;
   legacyFasta?: Exclude<FastaKindReadAuthority, { status: 'declared' }>;
   quickLookSource?: QuickLookPackageReceipt;
+  previewReceipt?: ExternalPreviewReceipt;
+  sourceFileView?: SourceFileView & {
+    receipt?: ExternalPreviewReceipt;
+    projectPackageId?: string;
+    sourceFileName?: string;
+    selectedRecord?: number;
+  };
 
   sequenceDocument?: SequenceDocumentRef;
+
+  tableDocument?: TableDocumentReference;
 
   assemblyEditDesignId?: string;
   isDirty?: boolean;
@@ -157,6 +181,7 @@ export interface Tab {
   initialAnnotationMapperPolicy?: IndexedGenomeInitialAnnotationMapperPolicy;
 
   initialStructureAttrs?: Structure3dAttrs;
+  structureRenderError?: string;
   molecularViewReferenceId?: string;
 
   structureInspection?: StructureInspection;
@@ -168,6 +193,14 @@ export interface Tab {
 
   recoveredDraft?: Record<string, string>;
 }
+
+export type CanvasTabIdentity =
+  | { type: 'sequence'; sequenceDocument: SequenceDocumentRef }
+  | { type: Exclude<TabType, 'sequence'>; entityId: string };
+
+export type TabUpdates = Partial<
+  Omit<Tab, 'id' | 'type' | 'entityId' | 'sequenceDocument' | 'assemblyEditDesignId'>
+>;
 
 export interface PanelState {
   id: string;

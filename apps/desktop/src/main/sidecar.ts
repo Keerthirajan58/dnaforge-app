@@ -36,8 +36,8 @@ import {
   prepareSidecarSpawn,
   sidecarSessionAuthority,
 } from './sidecar-session-runtime';
-import type { SidecarSessionSnapshot } from './sidecar-session-authority';
-import { stopChildProcessTree } from './sidecar-process-tree';
+import type { SidecarSessionSnapshot, SidecarSessionState } from './sidecar-session-authority';
+import { recordOwnedChildProcessTree, stopChildProcessTree } from './sidecar-process-tree';
 import { isSidecarOwnershipMismatch, readSidecarSessionErrorCode } from './sidecar-health-auth';
 import { sidecarControlPlaneEnv, sidecarProfileLockPath } from './sidecar-control-plane-env';
 import { reclaimAbandonedLockHolders } from './sidecar-owner-reclaim';
@@ -60,9 +60,12 @@ const pendingSidecarStops = new Set<ChildProcess>();
 
 async function stopOwnedSidecarProcess(child: ChildProcess): Promise<void> {
   pendingSidecarStops.add(child);
-  await stopChildProcessTree(child);
-  pendingSidecarStops.delete(child);
-  if (sidecarProcess === child) sidecarProcess = null;
+  try {
+    await stopChildProcessTree(child);
+  } finally {
+    pendingSidecarStops.delete(child);
+    if (sidecarProcess === child) sidecarProcess = null;
+  }
 }
 const STDERR_TAIL_LIMIT = 8000;
 const MAX_AUTO_RESTART_ATTEMPTS = 5;
@@ -70,42 +73,83 @@ const RESTART_BACKOFF_MS = [1000, 2000, 5000, 10000, 30000] as const;
 let sidecarStderrTail = '';
 const restartTerminatedLaunches = new Set<number>();
 let restartPromise: Promise<void> | null = null;
-let testHealthProbeLatchConsumed = false;
-let testHealthProbeLatchBlocked = false;
-let releaseTestHealthProbeLatch: (() => void) | null = null;
-let testRefreshResultLatchConsumed = false;
-let testRefreshResultLatchBlocked = false;
-let releaseTestRefreshResultLatch: (() => void) | null = null;
+let livenessCheckPromise: Promise<SidecarStatus> | null = null;
 
 export function getSidecarProcessPid(): number | null {
   const pid = sidecarProcess?.pid;
   return Number.isSafeInteger(pid) && Number(pid) > 0 ? Number(pid) : null;
 }
 
+export type SidecarActorState = 'stopped' | 'starting' | 'ready' | 'stopping';
+
 interface SidecarSupervisorState {
+  actorState: SidecarActorState;
   started: boolean;
   mainWindow: BrowserWindow | null;
+  getMainWindow: () => BrowserWindow | null;
   rendererBridge?: RendererBridgeConfig;
-  intentionalStop: boolean;
   restartAttempts: number;
   restartTimer: NodeJS.Timeout | null;
   launchId: number;
   bootstrap: Promise<void> | null;
   starting: Promise<void> | null;
-  shutdownRequested: boolean;
+  launchAbortController: AbortController | null;
+  commandQueue: Promise<void>;
+  needsPortReallocation: boolean;
 }
 
 const supervisorState: SidecarSupervisorState = {
+  actorState: 'stopped',
   started: false,
   mainWindow: null,
-  intentionalStop: false,
+  getMainWindow: () => null,
   restartAttempts: 0,
   restartTimer: null,
   launchId: 0,
   bootstrap: null,
   starting: null,
-  shutdownRequested: false,
+  launchAbortController: null,
+  commandQueue: Promise.resolve(),
+  needsPortReallocation: false,
 };
+
+function resolveCurrentMainWindow(): BrowserWindow | null {
+  const dynamicWindow = supervisorState.getMainWindow();
+  if (dynamicWindow) return dynamicWindow;
+  return supervisorState.mainWindow;
+}
+
+export function getSidecarActorState(): SidecarActorState {
+  return supervisorState.actorState;
+}
+
+function enqueueSupervisorCommand<T>(task: () => Promise<T>): Promise<T> {
+  const next = supervisorState.commandQueue.then(task, task);
+  supervisorState.commandQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function isPortBindConflict(stderr: string): boolean {
+  return /address already in use|eaddrinuse|winerror 10048/i.test(stderr);
+}
+
+function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function isSidecarTestHarness(): boolean {
   return !app.isPackaged && (process.env.NODE_ENV === 'test' || process.env.WAYPOINT_TEST === '1');
@@ -247,43 +291,39 @@ export function preflightSidecarRuntime(): void {
   }
 }
 
-export type SidecarStatus = 'starting' | 'ready' | 'stopped' | 'error' | 'timeout' | 'restarting';
+export type SidecarStatus = SidecarSessionState;
 
-let lastSidecarStatus: SidecarStatus = 'starting';
+sidecarSessionAuthority.subscribe(({ state }) => sendStatus(resolveCurrentMainWindow(), state));
 
 export function getLastSidecarStatus(): SidecarStatus {
-  return lastSidecarStatus;
+  return sidecarSessionAuthority.snapshot().state;
 }
 
 export async function refreshSidecarStatus(): Promise<SidecarStatus> {
-  if (supervisorState.shutdownRequested || sidecarSessionAuthority.snapshot().state === 'stopped')
-    return 'stopped';
-  if (lastSidecarStatus === 'ready' || lastSidecarStatus === 'restarting') {
-    return lastSidecarStatus;
+  if (sidecarSessionAuthority.snapshot().state === 'stopped') return 'stopped';
+  const currentStatus = sidecarSessionAuthority.snapshot().state;
+  if (currentStatus === 'ready' || currentStatus === 'restarting') {
+    return sidecarSessionAuthority.snapshot().state;
   }
 
   try {
     await ensureApiPort();
-    const statusAtProbeStart = lastSidecarStatus;
     const snapshot = sidecarSessionAuthority.snapshot();
     const result = await probeSidecarHealth(snapshot);
-    await waitForTestRefreshResultLatch();
-    if (lastSidecarStatus !== statusAtProbeStart || !sidecarSessionAuthority.isCurrent(snapshot)) {
-      return lastSidecarStatus;
+    if (!sidecarSessionAuthority.isCurrent(snapshot)) {
+      return sidecarSessionAuthority.snapshot().state;
     }
     if (result.state === 'ok') {
-      if (!sidecarSessionAuthority.markReady(snapshot.generation)) return lastSidecarStatus;
-      const mainWindow = supervisorState.mainWindow;
+      if (!sidecarSessionAuthority.markReady(snapshot.generation))
+        return sidecarSessionAuthority.snapshot().state;
       setMcpHttpInternalPort(result.body.mcp_http_internal_port);
-      sendStatus(mainWindow, 'ready');
     } else if (result.state === 'mismatch') {
-      if (lastSidecarStatus !== 'error') {
+      if (snapshot.state !== 'error') {
         console.warn(
           `[Sidecar] Status refresh rejected sidecar: ${describeHealthProbeFailure(result)}`
         );
       }
-      const mainWindow = supervisorState.mainWindow;
-      sendStatus(mainWindow, 'error');
+      sidecarSessionAuthority.markFailed(snapshot.generation, 'error');
     }
   } catch (err) {
     console.warn(
@@ -292,12 +332,11 @@ export async function refreshSidecarStatus(): Promise<SidecarStatus> {
     );
   }
 
-  return lastSidecarStatus;
+  return sidecarSessionAuthority.snapshot().state;
 }
 
 function sendStatus(win: BrowserWindow | null, status: SidecarStatus): void {
-  if (status !== lastSidecarStatus || status === 'ready') appendBootLog(`sidecar_status=${status}`);
-  lastSidecarStatus = status;
+  appendBootLog(`sidecar_status=${status}`);
   if (status !== 'ready') setMcpHttpInternalPort(null);
   if (win && !win.isDestroyed()) {
     sendRendererIpc(win.webContents, 'sidecar:status', status);
@@ -422,11 +461,23 @@ function spawnSidecarProcess(
     const apiDir = resolveApiDir(app.getAppPath());
     const python = resolveDevPython(apiDir);
     const agentToolsDir = join(apiDir, '../../packages/core/agent-tools');
+    const candidateGuardianPath =
+      process.platform === 'win32'
+        ? resolveProcessGuardianPath({
+            appPath: app.getAppPath(),
+            resourcesPath: process.resourcesPath,
+            isPackaged: false,
+          })
+        : undefined;
     const sourceLaunch = resolveDevelopmentSidecarLaunch({
       pythonPath: python,
       apiDir,
       apiPort,
       ownerPid: process.pid,
+      guardianPath:
+        candidateGuardianPath && existsSync(candidateGuardianPath)
+          ? candidateGuardianPath
+          : undefined,
     });
 
     console.log(
@@ -568,15 +619,18 @@ function describeHealthProbeFailure(result: Exclude<HealthProbe, { state: 'ok' }
 
 async function probeSidecarHealth(
   snapshot: SidecarSessionSnapshot,
-  timeoutMs?: number
+  timeoutMs?: number,
+  abortSignal?: AbortSignal
 ): Promise<HealthProbe> {
   const effectiveTimeout = timeoutMs ?? (isSidecarTestHarness() ? 5000 : 1000);
   try {
     const healthUrl = new URL(`http://127.0.0.1:${getApiPort()}/health`);
+    const timeoutSignal = AbortSignal.timeout(effectiveTimeout);
+    const signal = abortSignal ? AbortSignal.any([timeoutSignal, abortSignal]) : timeoutSignal;
     const res = await fetch(healthUrl, {
       headers: { 'X-DNAForge-Session': snapshot.token },
       redirect: 'manual',
-      signal: AbortSignal.timeout(effectiveTimeout),
+      signal,
     });
     if (!res.ok) {
       let failureBody: unknown = null;
@@ -718,10 +772,7 @@ async function probeAlreadyRunning(snapshot: SidecarSessionSnapshot): Promise<He
   return result;
 }
 
-function reportExistingSidecarMismatch(
-  mainWindow: BrowserWindow | null,
-  result: Extract<HealthProbe, { state: 'mismatch' }>
-): void {
+function reportExistingSidecarMismatch(result: Extract<HealthProbe, { state: 'mismatch' }>): void {
   const reason = describeHealthProbeFailure(result);
   recordSidecarLifecycle('health_mismatch', {
     reason,
@@ -729,15 +780,23 @@ function reportExistingSidecarMismatch(
     success: false,
     retryAttempt: supervisorState.restartAttempts,
   });
-  sendStatus(mainWindow, 'error');
+  sidecarSessionAuthority.markFailed(sidecarSessionAuthority.snapshot().generation, 'error');
 }
 
 export function startSidecar(
-  mainWindow: BrowserWindow | null,
+  mainWindow: BrowserWindow | (() => BrowserWindow | null) | null,
   rendererBridge?: RendererBridgeConfig
 ): Promise<void> {
   if (supervisorState.bootstrap) return supervisorState.bootstrap;
-  const bootstrap = startSidecarBootstrap(mainWindow, rendererBridge);
+  const getMainWindow = typeof mainWindow === 'function' ? mainWindow : () => mainWindow;
+  supervisorState.started = true;
+  supervisorState.mainWindow = typeof mainWindow === 'function' ? mainWindow() : mainWindow;
+  supervisorState.getMainWindow = getMainWindow;
+  supervisorState.rendererBridge = rendererBridge;
+  const bootstrapLaunchId = supervisorState.launchId;
+  const bootstrap = enqueueSupervisorCommand(() =>
+    startSidecarBootstrap(getMainWindow, rendererBridge, bootstrapLaunchId)
+  );
   supervisorState.bootstrap = bootstrap;
   const clearBootstrap = (): void => {
     if (supervisorState.bootstrap === bootstrap) supervisorState.bootstrap = null;
@@ -747,14 +806,18 @@ export function startSidecar(
 }
 
 async function startSidecarBootstrap(
-  mainWindow: BrowserWindow | null,
-  rendererBridge?: RendererBridgeConfig
+  getMainWindow: () => BrowserWindow | null,
+  rendererBridge?: RendererBridgeConfig,
+  bootstrapLaunchId: number = supervisorState.launchId
 ): Promise<void> {
   supervisorState.started = true;
-  supervisorState.mainWindow = mainWindow;
+  supervisorState.getMainWindow = getMainWindow;
+  supervisorState.mainWindow = getMainWindow();
   supervisorState.rendererBridge = rendererBridge;
-  if (supervisorState.shutdownRequested) return;
+  if (supervisorState.launchId !== bootstrapLaunchId) return;
+  if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
   if (crashLoopBreaker.isSafeMode()) return;
+  supervisorState.actorState = 'starting';
 
   try {
     const manifestRecovery = await finalizeInterruptedComputeManifestRemovals(
@@ -774,22 +837,24 @@ async function startSidecarBootstrap(
       `[Compute] Could not inspect interrupted provider removals: ${error instanceof Error ? error.message : String(error)}`
     );
   }
-  if (supervisorState.shutdownRequested) return;
+  if (supervisorState.launchId !== bootstrapLaunchId) return;
+  if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
   if (crashLoopBreaker.isSafeMode()) return;
 
   await ensureApiPort();
-  if (supervisorState.shutdownRequested) return;
-  if (crashLoopBreaker.isSafeMode()) return;
-  await waitForTestPreSpawnDelay();
-  if (supervisorState.shutdownRequested) return;
+  if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
+  if (supervisorState.launchId !== bootstrapLaunchId) return;
   if (crashLoopBreaker.isSafeMode()) return;
 
   const existingSession = sidecarSessionAuthority.snapshot();
   const existingProbe = await probeAlreadyRunning(existingSession);
-  if (supervisorState.shutdownRequested) return;
+  if (supervisorState.launchId !== bootstrapLaunchId) return;
+  if (!sidecarSessionAuthority.isCurrent(existingSession)) return;
+  if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
   if (crashLoopBreaker.isSafeMode()) return;
   if (existingProbe.state === 'mismatch') {
-    reportExistingSidecarMismatch(mainWindow, existingProbe);
+    supervisorState.actorState = 'stopped';
+    reportExistingSidecarMismatch(existingProbe);
     return;
   }
   if (existingProbe.state === 'ok') {
@@ -798,20 +863,23 @@ async function startSidecarBootstrap(
     supervisorState.restartAttempts = 0;
     recordSidecarLifecycle('already_running', { success: true });
     if (!sidecarSessionAuthority.markReady(existingSession.generation)) return;
+    supervisorState.actorState = 'ready';
     setMcpHttpInternalPort(existingProbe.body.mcp_http_internal_port);
-    sendStatus(mainWindow, 'ready');
     return;
   }
 
   await launchSidecar('initial');
 }
 
-async function launchSidecar(reason: 'initial' | 'respawn' | 'manual_restart'): Promise<void> {
-  const mainWindow = supervisorState.mainWindow;
+async function launchSidecar(
+  reason: 'initial' | 'respawn' | 'manual_restart',
+  expectedLaunchId?: number
+): Promise<void> {
   if (!supervisorState.started) {
     throw new Error('[Sidecar] Cannot launch sidecar before its host is registered');
   }
-  if (supervisorState.shutdownRequested) return;
+  if (expectedLaunchId !== undefined && expectedLaunchId !== supervisorState.launchId) return;
+  if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
   if (crashLoopBreaker.isSafeMode()) return;
 
   if (supervisorState.starting) {
@@ -819,137 +887,189 @@ async function launchSidecar(reason: 'initial' | 'respawn' | 'manual_restart'): 
   }
 
   const launchPromise = (async () => {
-    if (supervisorState.shutdownRequested) return;
+    if (expectedLaunchId !== undefined && expectedLaunchId !== supervisorState.launchId) return;
+    if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
     if (crashLoopBreaker.isSafeMode()) return;
     clearRestartTimer();
     const launchId = ++supervisorState.launchId;
-    const launchSession = prepareSidecarSpawn(reason);
-    if (supervisorState.shutdownRequested) return;
-    if (crashLoopBreaker.isSafeMode()) return;
-    supervisorState.intentionalStop = false;
-    sidecarStderrTail = '';
-
-    sendStatus(mainWindow, reason === 'initial' ? 'starting' : 'restarting');
-    recordSidecarLifecycle(reason, {
-      manual: reason === 'manual_restart',
-      retryAttempt: supervisorState.restartAttempts,
-      success: true,
-    });
+    supervisorState.actorState = 'starting';
+    const abortController = new AbortController();
+    supervisorState.launchAbortController = abortController;
 
     try {
-      await reclaimAbandonedProfileLock();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[Sidecar] Could not clear an abandoned profile lock: ${message}`);
-      recordSidecarLifecycle('reclaim_failed', {
-        reason: message,
-        fatal: true,
-        success: false,
+      if (supervisorState.needsPortReallocation) {
+        await ensureApiPort({ forceReallocate: true });
+        if (
+          launchId !== supervisorState.launchId ||
+          sidecarSessionAuthority.snapshot().state === 'stopped' ||
+          crashLoopBreaker.isSafeMode()
+        ) {
+          return;
+        }
+        supervisorState.needsPortReallocation = false;
+      }
+
+      const launchSession = prepareSidecarSpawn(reason);
+      if (
+        launchId !== supervisorState.launchId ||
+        sidecarSessionAuthority.snapshot().state === 'stopped' ||
+        crashLoopBreaker.isSafeMode()
+      ) {
+        return;
+      }
+      sidecarStderrTail = '';
+
+      recordSidecarLifecycle(reason, {
+        manual: reason === 'manual_restart',
         retryAttempt: supervisorState.restartAttempts,
-      });
-      sendStatus(mainWindow, 'error');
-      return;
-    }
-
-    let launchedChild: ChildProcess;
-    try {
-      launchedChild = spawnSidecarProcess(launchSession, supervisorState.rendererBridge);
-      watchProcessMemory(launchedChild.pid);
-      sidecarSpawnedAtMs = Date.now();
-      sidecarProcess = launchedChild;
-    } catch (err) {
-      console.error(`[Sidecar] Failed to resolve sidecar:`, err);
-      recordSidecarLifecycle('resolve_failed', {
-        reason: err instanceof Error ? err.message : String(err),
-        fatal: true,
-        success: false,
-      });
-      sendStatus(mainWindow, 'error');
-      return;
-    }
-
-    const launchedAt = sidecarSpawnedAtMs ?? Date.now();
-    try {
-      launchedChild.stdout?.on('data', (data: Buffer) => {
-        console.log(`[Sidecar stdout] ${data.toString().trim()}`);
+        success: true,
       });
 
-      launchedChild.stderr?.on('data', (data: Buffer) => {
-        const chunk = data.toString();
-        appendStderrTail(chunk);
-        console.error(`[Sidecar stderr] ${chunk.trim()}`);
-      });
-
-      launchedChild.on('exit', (code, signal) => {
-        console.log(`[Sidecar] Process terminated: code=${code}, signal=${signal}`);
-        retireOperationConnectionReceipt(launchSession.token);
-        if (restartTerminatedLaunches.delete(launchId) || launchId !== supervisorState.launchId) {
-          recordSidecarLifecycle('stopped', {
-            pid: launchedChild.pid,
-            spawnedAt: launchedAt,
-            code,
-            signal,
-            success: true,
-          });
+      try {
+        await reclaimAbandonedProfileLock();
+      } catch (error) {
+        if (
+          launchId !== supervisorState.launchId ||
+          sidecarSessionAuthority.snapshot().state === 'stopped' ||
+          crashLoopBreaker.isSafeMode() ||
+          !sidecarSessionAuthority.isCurrent(launchSession)
+        ) {
           return;
         }
-
-        if (sidecarProcess === launchedChild) sidecarProcess = null;
-        if (supervisorState.intentionalStop) {
-          recordSidecarLifecycle('stopped', {
-            spawnedAt: launchedAt,
-            pid: launchedChild.pid,
-            code,
-            signal,
-            success: true,
-          });
-          sendStatus(mainWindow, 'stopped');
-          return;
-        }
-
-        crashLoopBreaker.record({
-          process_type: 'sidecar',
-          reason: signal ? 'killed' : code === 0 ? 'clean-exit' : 'abnormal-exit',
-          exitCode: code,
-          signal,
-          ...processExitSnapshot(launchedChild.pid, sidecarSpawnedAtMs ?? undefined),
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[Sidecar] Could not clear an abandoned profile lock: ${message}`);
+        recordSidecarLifecycle('reclaim_failed', {
+          reason: message,
+          fatal: true,
+          success: false,
+          retryAttempt: supervisorState.restartAttempts,
         });
-        recordSidecarLifecycle('exit', {
-          spawnedAt: launchedAt,
-          pid: launchedChild.pid,
-          code,
-          signal,
+        supervisorState.actorState = 'stopped';
+        sidecarSessionAuthority.markFailed(launchSession.generation, 'error');
+        return;
+      }
+
+      if (
+        launchId !== supervisorState.launchId ||
+        sidecarSessionAuthority.snapshot().state === 'stopped' ||
+        crashLoopBreaker.isSafeMode() ||
+        !sidecarSessionAuthority.isCurrent(launchSession)
+      ) {
+        return;
+      }
+
+      let launchedChild: ChildProcess;
+      try {
+        launchedChild = spawnSidecarProcess(launchSession, supervisorState.rendererBridge);
+        recordOwnedChildProcessTree(launchedChild);
+        watchProcessMemory(launchedChild.pid);
+        sidecarSpawnedAtMs = Date.now();
+        sidecarProcess = launchedChild;
+      } catch (err) {
+        console.error(`[Sidecar] Failed to resolve sidecar:`, err);
+        recordSidecarLifecycle('resolve_failed', {
+          reason: err instanceof Error ? err.message : String(err),
+          fatal: true,
+          success: false,
+        });
+        supervisorState.actorState = 'stopped';
+        sidecarSessionAuthority.markFailed(launchSession.generation, 'error');
+        return;
+      }
+
+      const launchedAt = sidecarSpawnedAtMs ?? Date.now();
+      try {
+        launchedChild.stdout?.on('data', (data: Buffer) => {
+          console.log(`[Sidecar stdout] ${data.toString().trim()}`);
+        });
+
+        launchedChild.stderr?.on('data', (data: Buffer) => {
+          const chunk = data.toString();
+          appendStderrTail(chunk);
+          console.error(`[Sidecar stderr] ${chunk.trim()}`);
+        });
+
+        launchedChild.on('exit', (code, signal) => {
+          console.log(`[Sidecar] Process terminated: code=${code}, signal=${signal}`);
+          retireOperationConnectionReceipt(launchSession.token);
+          if (isPortBindConflict(sidecarStderrTail)) {
+            supervisorState.needsPortReallocation = true;
+          }
+          if (restartTerminatedLaunches.delete(launchId) || launchId !== supervisorState.launchId) {
+            recordSidecarLifecycle('stopped', {
+              pid: launchedChild.pid,
+              spawnedAt: launchedAt,
+              code,
+              signal,
+              success: true,
+            });
+            return;
+          }
+
+          if (sidecarProcess === launchedChild) sidecarProcess = null;
+          if (sidecarSessionAuthority.snapshot().state === 'stopped') {
+            supervisorState.actorState = 'stopped';
+            recordSidecarLifecycle('stopped', {
+              spawnedAt: launchedAt,
+              pid: launchedChild.pid,
+              code,
+              signal,
+              success: true,
+            });
+            sidecarSessionAuthority.markStopped();
+            return;
+          }
+
+          supervisorState.actorState = 'stopped';
+          crashLoopBreaker.record({
+            process_type: 'sidecar',
+            reason: signal ? 'killed' : code === 0 ? 'clean-exit' : 'abnormal-exit',
+            exitCode: code,
+            signal,
+            ...processExitSnapshot(launchedChild.pid, sidecarSpawnedAtMs ?? undefined),
+          });
+          recordSidecarLifecycle('exit', {
+            spawnedAt: launchedAt,
+            pid: launchedChild.pid,
+            code,
+            signal,
+            retryAttempt: supervisorState.restartAttempts,
+            fatal: true,
+            success: false,
+          });
+          scheduleRestart('exit', launchId);
+        });
+
+        launchedChild.on('error', (err) => {
+          console.error(`[Sidecar] Failed to spawn: ${err.message}`);
+          if (launchId !== supervisorState.launchId) return;
+          if (sidecarProcess === launchedChild) sidecarProcess = null;
+          supervisorState.actorState = 'stopped';
+          recordSidecarLifecycle('spawn_error', {
+            reason: err.message,
+            retryAttempt: supervisorState.restartAttempts,
+            fatal: true,
+            success: false,
+          });
+          scheduleRestart('spawn_error', launchId);
+        });
+
+        await pollHealthCheck(launchId, launchSession, launchedChild, abortController.signal);
+      } catch (err) {
+        console.error(`[Sidecar] Start failed:`, err);
+        recordSidecarLifecycle('start_failed', {
+          reason: err instanceof Error ? err.message : String(err),
           retryAttempt: supervisorState.restartAttempts,
           fatal: true,
           success: false,
         });
-        scheduleRestart('exit', launchId);
-      });
-
-      launchedChild.on('error', (err) => {
-        console.error(`[Sidecar] Failed to spawn: ${err.message}`);
-        if (launchId !== supervisorState.launchId) return;
-        if (sidecarProcess === launchedChild) sidecarProcess = null;
-        recordSidecarLifecycle('spawn_error', {
-          reason: err.message,
-          retryAttempt: supervisorState.restartAttempts,
-          fatal: true,
-          success: false,
-        });
-        scheduleRestart('spawn_error', launchId);
-      });
-
-      await pollHealthCheck(mainWindow, launchId, launchSession, launchedChild);
-    } catch (err) {
-      console.error(`[Sidecar] Start failed:`, err);
-      recordSidecarLifecycle('start_failed', {
-        reason: err instanceof Error ? err.message : String(err),
-        retryAttempt: supervisorState.restartAttempts,
-        fatal: true,
-        success: false,
-      });
-      if (await terminateCurrentSidecarForRestart(launchId, launchedChild, 'start_failed')) {
-        scheduleRestart('start_failed', launchId);
+        if (await terminateCurrentSidecarForRestart(launchId, launchedChild, 'start_failed')) {
+          scheduleRestart('start_failed', launchId);
+        }
+      }
+    } finally {
+      if (supervisorState.launchAbortController === abortController) {
+        supervisorState.launchAbortController = null;
       }
     }
   })();
@@ -964,11 +1084,29 @@ async function launchSidecar(reason: 'initial' | 'respawn' | 'manual_restart'): 
   }
 }
 
+async function terminateSidecarOnMismatch(
+  launchId: number,
+  launchedChild: ChildProcess
+): Promise<void> {
+  restartTerminatedLaunches.add(launchId);
+  if (sidecarProcess === launchedChild) sidecarProcess = null;
+  if (launchId === supervisorState.launchId && supervisorState.actorState !== 'stopping') {
+    supervisorState.actorState = 'stopped';
+  }
+  try {
+    await stopOwnedSidecarProcess(launchedChild);
+  } catch (error) {
+    console.error(
+      `[Sidecar] Process-tree termination after mismatch failed: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
 async function pollHealthCheck(
-  mainWindow: BrowserWindow | null,
   launchId: number,
   launchSession: SidecarSessionSnapshot,
-  launchedChild: ChildProcess
+  launchedChild: ChildProcess,
+  abortSignal?: AbortSignal
 ): Promise<void> {
   const maxAttempts = 120;
   const intervalMs = 500;
@@ -978,24 +1116,18 @@ async function pollHealthCheck(
       !sidecarProcess ||
       sidecarProcess !== launchedChild ||
       launchId !== supervisorState.launchId ||
-      supervisorState.shutdownRequested
+      sidecarSessionAuthority.snapshot().state === 'stopped' ||
+      abortSignal?.aborted
     ) {
       console.log('[Sidecar] Process exited or launch was superseded, aborting health check');
       return;
     }
-    await waitForTestHealthProbeLatch();
+    const result = await probeSidecarHealth(launchSession, 2000, abortSignal);
     if (
       sidecarProcess !== launchedChild ||
       launchId !== supervisorState.launchId ||
-      supervisorState.shutdownRequested
-    ) {
-      return;
-    }
-    const result = await probeSidecarHealth(launchSession, 2000);
-    if (
-      sidecarProcess !== launchedChild ||
-      launchId !== supervisorState.launchId ||
-      supervisorState.shutdownRequested
+      sidecarSessionAuthority.snapshot().state === 'stopped' ||
+      abortSignal?.aborted
     ) {
       return;
     }
@@ -1006,11 +1138,11 @@ async function pollHealthCheck(
         );
         return;
       }
+      supervisorState.actorState = 'ready';
       console.log(`[Sidecar] Health check passed (attempt ${attempt})`);
       supervisorState.restartAttempts = 0;
       recordSidecarLifecycle('ready', { success: true });
       setMcpHttpInternalPort(result.body.mcp_http_internal_port);
-      sendStatus(mainWindow, 'ready');
       return;
     }
     if (result.state === 'mismatch') {
@@ -1019,20 +1151,23 @@ async function pollHealthCheck(
           `${describeHealthProbeFailure(result)}. ` +
           `Quit other DNAForge instances and relaunch.`
       );
+      supervisorState.needsPortReallocation = true;
       recordSidecarLifecycle('health_mismatch', {
         reason: describeHealthProbeFailure(result),
         fatal: true,
         success: false,
         retryAttempt: supervisorState.restartAttempts,
       });
-      sendStatus(mainWindow, 'error');
+      await terminateSidecarOnMismatch(launchId, launchedChild);
+      sidecarSessionAuthority.markFailed(launchSession.generation, 'error');
       return;
     }
-    await new Promise((r) => setTimeout(r, intervalMs));
+    await delayWithAbort(intervalMs, abortSignal);
     if (
       sidecarProcess !== launchedChild ||
       launchId !== supervisorState.launchId ||
-      supervisorState.shutdownRequested
+      sidecarSessionAuthority.snapshot().state === 'stopped' ||
+      abortSignal?.aborted
     ) {
       return;
     }
@@ -1041,7 +1176,8 @@ async function pollHealthCheck(
   if (
     sidecarProcess !== launchedChild ||
     launchId !== supervisorState.launchId ||
-    supervisorState.shutdownRequested
+    sidecarSessionAuthority.snapshot().state === 'stopped' ||
+    abortSignal?.aborted
   ) {
     return;
   }
@@ -1051,7 +1187,11 @@ async function pollHealthCheck(
     success: false,
     retryAttempt: supervisorState.restartAttempts,
   });
-  sendStatus(mainWindow, 'timeout');
+  if (supervisorState.restartAttempts < MAX_AUTO_RESTART_ATTEMPTS) {
+    sidecarSessionAuthority.markRestarting();
+  } else {
+    sidecarSessionAuthority.markFailed(launchSession.generation, 'timeout');
+  }
   if (await terminateCurrentSidecarForRestart(launchId, launchedChild, 'health_timeout')) {
     scheduleRestart('health_timeout', launchId);
   }
@@ -1065,6 +1205,7 @@ async function terminateCurrentSidecarForRestart(
   if (launchId !== supervisorState.launchId || sidecarProcess !== launchedChild) return false;
   restartTerminatedLaunches.add(launchId);
   sidecarProcess = null;
+  supervisorState.actorState = 'stopping';
   recordSidecarLifecycle('terminate_for_restart', {
     reason,
     retryAttempt: supervisorState.restartAttempts,
@@ -1072,6 +1213,7 @@ async function terminateCurrentSidecarForRestart(
   });
   try {
     await stopOwnedSidecarProcess(launchedChild);
+    if (launchId === supervisorState.launchId) supervisorState.actorState = 'stopped';
     return true;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1082,23 +1224,18 @@ async function terminateCurrentSidecarForRestart(
       success: false,
       retryAttempt: supervisorState.restartAttempts,
     });
-    const mainWindow = supervisorState.mainWindow;
-    sendStatus(mainWindow, 'error');
+    if (launchId === supervisorState.launchId) {
+      supervisorState.actorState = 'stopped';
+      sidecarSessionAuthority.markFailed(sidecarSessionAuthority.snapshot().generation, 'error');
+    }
     return false;
   }
 }
 
 function scheduleRestart(reason: string, originatingLaunchId: number): void {
-  const mainWindow = supervisorState.mainWindow;
   if (originatingLaunchId !== supervisorState.launchId) return;
-  if (
-    !supervisorState.started ||
-    supervisorState.intentionalStop ||
-    supervisorState.shutdownRequested
-  )
-    return;
+  if (!supervisorState.started || sidecarSessionAuthority.snapshot().state === 'stopped') return;
   if (crashLoopBreaker.isSafeMode()) return;
-  sidecarSessionAuthority.markRestarting();
   if (supervisorState.restartTimer) return;
 
   if (supervisorState.restartAttempts >= MAX_AUTO_RESTART_ATTEMPTS) {
@@ -1111,7 +1248,8 @@ function scheduleRestart(reason: string, originatingLaunchId: number): void {
       fatal: true,
       success: false,
     });
-    sendStatus(mainWindow, 'error');
+    supervisorState.actorState = 'stopped';
+    sidecarSessionAuthority.markFailed(sidecarSessionAuthority.snapshot().generation, 'error');
     return;
   }
 
@@ -1124,29 +1262,29 @@ function scheduleRestart(reason: string, originatingLaunchId: number): void {
     retryAttempt: attempt,
     success: true,
   });
-  sendStatus(mainWindow, 'restarting');
+  sidecarSessionAuthority.markRestarting();
   supervisorState.restartTimer = setTimeout(() => {
     supervisorState.restartTimer = null;
-    void launchSidecar('respawn');
+    void enqueueSupervisorCommand(() => launchSidecar('respawn', originatingLaunchId));
   }, delay);
 }
 
 export function restartSidecar(): Promise<void> {
   if (restartPromise) return restartPromise;
-  if (supervisorState.shutdownRequested) {
+  if (sidecarSessionAuthority.snapshot().state === 'stopped') {
     return Promise.reject(new Error('[Sidecar] Cannot restart during shutdown'));
   }
   const tracked = performRestartSidecar()
     .catch((error: unknown) => {
-      const mainWindow = supervisorState.mainWindow;
-      if (!supervisorState.shutdownRequested && supervisorState.started) {
+      if (sidecarSessionAuthority.snapshot().state !== 'stopped' && supervisorState.started) {
         recordSidecarLifecycle('manual_restart_failed', {
           manual: true,
           fatal: true,
           success: false,
           reason: error instanceof Error ? error.message : String(error),
         });
-        sendStatus(mainWindow, 'error');
+        supervisorState.actorState = 'stopped';
+        sidecarSessionAuthority.markFailed(sidecarSessionAuthority.snapshot().generation, 'error');
       }
       throw error;
     })
@@ -1158,7 +1296,6 @@ export function restartSidecar(): Promise<void> {
 }
 
 async function performRestartSidecar(): Promise<void> {
-  const mainWindow = supervisorState.mainWindow;
   if (!supervisorState.started) {
     throw new Error('[Sidecar] Cannot restart before sidecar has been started once');
   }
@@ -1166,46 +1303,62 @@ async function performRestartSidecar(): Promise<void> {
   supervisorState.restartAttempts = 0;
   recordSidecarLifecycle('manual_restart_requested', { manual: true, success: true });
   sidecarSessionAuthority.markRestarting();
-  sendStatus(mainWindow, 'restarting');
-  await waitForTestManualRestartDelay();
+  const previousLaunchId = supervisorState.launchId;
+  supervisorState.launchId += 1;
+  supervisorState.actorState = 'stopping';
+  supervisorState.launchAbortController?.abort();
   if (sidecarProcess) {
-    supervisorState.intentionalStop = true;
-    const oldLaunchId = supervisorState.launchId;
-    restartTerminatedLaunches.add(oldLaunchId);
+    restartTerminatedLaunches.add(previousLaunchId);
     const child = sidecarProcess;
     sidecarProcess = null;
     await stopOwnedSidecarProcess(child);
   }
-  failManualRestartForTest();
-  const currentSession = sidecarSessionAuthority.snapshot();
-  if (currentSession.owner === 'external' && !sidecarProcess) {
-    const existingProbe = await probeAlreadyRunning(currentSession);
-    if (supervisorState.shutdownRequested) return;
+  await enqueueSupervisorCommand(async () => {
+    if (sidecarProcess) {
+      restartTerminatedLaunches.add(supervisorState.launchId);
+      const child = sidecarProcess;
+      sidecarProcess = null;
+      await stopOwnedSidecarProcess(child);
+    }
+    const currentSession = sidecarSessionAuthority.snapshot();
+    if (currentSession.owner === 'external' && !sidecarProcess) {
+      const existingProbe = await probeAlreadyRunning(currentSession);
+      if (!sidecarSessionAuthority.isCurrent(currentSession)) return;
+      if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
+      if (crashLoopBreaker.isSafeMode()) return;
+      if (existingProbe.state === 'mismatch') {
+        supervisorState.actorState = 'stopped';
+        reportExistingSidecarMismatch(existingProbe);
+        return;
+      }
+      if (existingProbe.state === 'ok') {
+        if (!sidecarSessionAuthority.markReady(currentSession.generation)) return;
+        supervisorState.actorState = 'ready';
+        setMcpHttpInternalPort(existingProbe.body.mcp_http_internal_port);
+        return;
+      }
+    }
+    if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
     if (crashLoopBreaker.isSafeMode()) return;
-    if (existingProbe.state === 'mismatch') {
-      reportExistingSidecarMismatch(mainWindow, existingProbe);
-      return;
+    if (supervisorState.starting) {
+      await supervisorState.starting.catch(() => undefined);
     }
-    if (existingProbe.state === 'ok') {
-      supervisorState.intentionalStop = false;
-      if (!sidecarSessionAuthority.markReady(currentSession.generation)) return;
-      setMcpHttpInternalPort(existingProbe.body.mcp_http_internal_port);
-      sendStatus(mainWindow, 'ready');
-      return;
-    }
-  }
-  if (supervisorState.shutdownRequested) return;
-  if (crashLoopBreaker.isSafeMode()) return;
-  supervisorState.starting = null;
-  supervisorState.intentionalStop = false;
-  await ensureApiPort();
-  await launchSidecar('manual_restart');
+    if (sidecarSessionAuthority.snapshot().state === 'stopped') return;
+    if (crashLoopBreaker.isSafeMode()) return;
+    supervisorState.starting = null;
+    await ensureApiPort(
+      supervisorState.needsPortReallocation ? { forceReallocate: true } : undefined
+    );
+    supervisorState.needsPortReallocation = false;
+    await launchSidecar('manual_restart');
+  });
 }
 
 export async function killSidecar(): Promise<void> {
-  supervisorState.shutdownRequested = true;
-  supervisorState.intentionalStop = true;
   sidecarSessionAuthority.markStopped();
+  supervisorState.actorState = 'stopping';
+  supervisorState.launchId += 1;
+  supervisorState.launchAbortController?.abort();
   clearRestartTimer();
   const stopCurrentChild = async (): Promise<void> => {
     const children = new Set(pendingSidecarStops);
@@ -1216,98 +1369,53 @@ export async function killSidecar(): Promise<void> {
     }
   };
   await stopCurrentChild();
-  const inFlight = [supervisorState.bootstrap, supervisorState.starting, restartPromise].filter(
-    (promise): promise is Promise<void> => promise !== null
-  );
+  const inFlight = [
+    supervisorState.commandQueue,
+    supervisorState.bootstrap,
+    supervisorState.starting,
+    restartPromise,
+  ].filter((promise): promise is Promise<void> => promise !== null);
   if (inFlight.length > 0) await Promise.allSettled(inFlight);
   await stopCurrentChild();
-  supervisorState.intentionalStop = true;
+  supervisorState.actorState = 'stopped';
   sidecarSessionAuthority.markStopped();
 }
 
-async function waitForTestPreSpawnDelay(): Promise<void> {
-  if (!isSidecarTestHarness()) return;
-  const delayMs = Number(process.env.DNAFORGE_TEST_SIDECAR_PRE_SPAWN_DELAY_MS ?? 0);
-  if (!Number.isFinite(delayMs) || delayMs <= 0) return;
-  await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, 30_000)));
-}
-
-async function waitForTestHealthProbeLatch(): Promise<void> {
+export function verifySidecarLiveness(): Promise<SidecarStatus> {
+  if (livenessCheckPromise) return livenessCheckPromise;
   if (
-    !isSidecarTestHarness() ||
-    process.env.DNAFORGE_TEST_SIDECAR_HEALTH_PROBE_LATCH !== '1' ||
-    testHealthProbeLatchConsumed
+    !supervisorState.started ||
+    sidecarSessionAuthority.snapshot().state !== 'ready' ||
+    crashLoopBreaker.isSafeMode()
   ) {
-    return;
+    return Promise.resolve(sidecarSessionAuthority.snapshot().state);
   }
-  testHealthProbeLatchConsumed = true;
-  testHealthProbeLatchBlocked = true;
-  await new Promise<void>((resolve) => {
-    releaseTestHealthProbeLatch = resolve;
+  const tracked = (async (): Promise<SidecarStatus> => {
+    const snapshot = sidecarSessionAuthority.snapshot();
+    await ensureApiPort();
+    if (!sidecarSessionAuthority.isCurrent(snapshot)) {
+      return sidecarSessionAuthority.snapshot().state;
+    }
+    const result = await probeSidecarHealth(snapshot, 2000);
+    if (!sidecarSessionAuthority.isCurrent(snapshot) || result.state === 'ok') {
+      return sidecarSessionAuthority.snapshot().state;
+    }
+    recordSidecarLifecycle('liveness_failed', {
+      reason: describeHealthProbeFailure(result),
+      fatal: false,
+      success: false,
+      retryAttempt: supervisorState.restartAttempts,
+    });
+    if (result.state === 'mismatch') {
+      supervisorState.needsPortReallocation = true;
+    }
+    await restartSidecar().catch(() => undefined);
+    return sidecarSessionAuthority.snapshot().state;
+  })().finally(() => {
+    if (livenessCheckPromise === tracked) livenessCheckPromise = null;
   });
-  releaseTestHealthProbeLatch = null;
-  testHealthProbeLatchBlocked = false;
-}
-
-async function waitForTestRefreshResultLatch(): Promise<void> {
-  const requiredStatus = process.env.DNAFORGE_TEST_SIDECAR_REFRESH_RESULT_LATCH_STATUS;
-  if (
-    !isSidecarTestHarness() ||
-    process.env.DNAFORGE_TEST_SIDECAR_REFRESH_RESULT_LATCH !== '1' ||
-    (requiredStatus && lastSidecarStatus !== requiredStatus) ||
-    testRefreshResultLatchConsumed
-  ) {
-    return;
-  }
-  testRefreshResultLatchConsumed = true;
-  testRefreshResultLatchBlocked = true;
-  await new Promise<void>((resolve) => {
-    releaseTestRefreshResultLatch = resolve;
-  });
-  releaseTestRefreshResultLatch = null;
-  testRefreshResultLatchBlocked = false;
-}
-
-async function waitForTestManualRestartDelay(): Promise<void> {
-  if (!isSidecarTestHarness()) return;
-  const delayMs = Number(process.env.DNAFORGE_TEST_SIDECAR_MANUAL_RESTART_DELAY_MS ?? 0);
-  if (!Number.isFinite(delayMs) || delayMs <= 0) return;
-  await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, 30_000)));
-}
-
-function failManualRestartForTest(): void {
-  if (isSidecarTestHarness() && process.env.DNAFORGE_TEST_SIDECAR_MANUAL_RESTART_FAILURE === '1') {
-    throw new Error('[Sidecar] Injected manual restart failure');
-  }
-}
-
-export function getTestHealthProbeLatchState(): { blocked: boolean; consumed: boolean } {
-  return {
-    blocked: testHealthProbeLatchBlocked,
-    consumed: testHealthProbeLatchConsumed,
-  };
-}
-
-export function releaseTestHealthProbe(): void {
-  releaseTestHealthProbeLatch?.();
-}
-
-export function getTestRefreshResultLatchState(): { blocked: boolean; consumed: boolean } {
-  return {
-    blocked: testRefreshResultLatchBlocked,
-    consumed: testRefreshResultLatchConsumed,
-  };
-}
-
-export function releaseTestRefreshResult(): void {
-  releaseTestRefreshResultLatch?.();
-}
-
-export function setTestSidecarStatus(status: SidecarStatus): void {
-  if (!isSidecarTestHarness()) {
-    throw new Error('[Sidecar] Test status override is unavailable outside the test harness');
-  }
-  lastSidecarStatus = status;
+  livenessCheckPromise = tracked;
+  return tracked;
 }
 
 onCrashLoop(() => {

@@ -1,9 +1,16 @@
+import { isForgePackageMetaPath } from '../shared/forge-package-path';
+import { parseTablePackageHead } from '../shared/table-package';
+import { publishTablePackageInMain, readTablePackageInMain } from './table-package';
+import { writeWithBoundFileRetention } from './saved-file-publication';
 import { resolveProjectFilePath } from '../shared/workspace-file-path';
 import { inferCatalogFileKind } from '../shared/catalog-file-kind';
+import { stageCatalogFileSource, withCatalogFileSource } from './catalog-file-source-retention';
+import { assertCommittedDatabaseReadAllowed } from './workspace-sync-database-fence';
 import { registerWorkspaceFileInDb } from './catalog-entity-registration';
 import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { access, mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
-import { basename, join, relative, isAbsolute } from 'node:path';
+import { basename, dirname, join, relative, isAbsolute } from 'node:path';
 import type Database from 'better-sqlite3';
 import { NativeFileDocumentOwner, type NativeFileDocumentRecord } from './file-document-owner';
 import { canonicalWorkspacePath } from './primer-artifact-files';
@@ -204,6 +211,7 @@ export function createNativeFileDocuments(options: {
   return new NativeFileDocumentOwner({
     normalizePath: workspaceMutationRootIdentity,
     beginLegacyMigration() {
+      if (migrationRunning) return;
       migrationRunning = true;
       migrationFinished = new Promise<void>((resolve) => {
         finishMigration = resolve;
@@ -253,6 +261,39 @@ export function createNativeFileDocuments(options: {
       finishMigration?.();
     },
     resolveIdentity,
+    async retireReboundIdentity({ path, previousDocumentId, documentId }) {
+      const previousPath = identityPath(previousDocumentId);
+      let previous: unknown;
+      try {
+        previous = JSON.parse(await readFile(previousPath, 'utf8'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+        throw error;
+      }
+      if (
+        !previous ||
+        typeof previous !== 'object' ||
+        !('path' in previous) ||
+        previous.path !== path ||
+        !('documentId' in previous) ||
+        previous.documentId !== previousDocumentId ||
+        !('dirty' in previous) ||
+        previous.dirty !== false
+      )
+        throw new Error('The prior pending table identity is not a clean matching native binding.');
+      const current = JSON.parse(
+        await readFile(recordPath(path), 'utf8')
+      ) as NativeFileDocumentRecord;
+      if (
+        current.documentId !== documentId ||
+        current.path !== path ||
+        current.dirty ||
+        !isForgePackageMetaPath(path, 'table.json')
+      )
+        throw new Error('The active native table binding was not durably recorded.');
+      await rm(previousPath);
+      await syncDirectory(dirname(previousPath));
+    },
     async listRetainedDirty() {
       return (await identityRecords()).filter(
         (record) =>
@@ -288,9 +329,9 @@ export function createNativeFileDocuments(options: {
         ? (
             db
               .prepare(
-                'SELECT path,repo_uuid FROM workspaces WHERE path IS NOT NULL AND archived_at IS NULL AND trashed_at IS NULL'
+                'SELECT id,path,repo_uuid FROM workspaces WHERE path IS NOT NULL AND archived_at IS NULL AND trashed_at IS NULL'
               )
-              .all() as Array<{ path: string; repo_uuid: string | null }>
+              .all() as Array<{ id:number; path: string; repo_uuid: string | null }>
           ).find((row) => workspaceMutationRootIdentity(row.path) === root)
         : undefined;
       const storedPath = owner && root ? join(owner.path, relative(root, path)) : path;
@@ -302,17 +343,28 @@ export function createNativeFileDocuments(options: {
       if (rows.length > 1)
         throw new Error('AMBIGUOUS_FILE_DOCUMENT: Multiple catalog identities claim this file.');
       const retained = (await identityRecords()).find((record) => record.path === path);
-      const documentId =
-        rows[0]?.id ??
-        retained?.documentId ??
-        (owner?.repo_uuid
-          ? registerWorkspaceFileInDb(db, {
-              path: storedPath,
-              workspaceRoot: owner.path,
-              entityType: 'file',
-              fileKind: inferCatalogFileKind(storedPath),
-            }).id
-          : `file-document:${randomUUID()}`);
+      let documentId = rows[0]?.id ?? retained?.documentId;
+      if (!documentId && owner?.repo_uuid) {
+        const input = {
+          path: storedPath,
+          workspaceRoot: owner.path,
+          entityType: 'file',
+          fileKind: inferCatalogFileKind(storedPath),
+        } as const;
+        const assertCurrent = options.captureWorkspace?.(owner.path, false) ?? (() => assertCommittedDatabaseReadAllowed(db));
+        const row = await withCatalogFileSource(
+          db, input, () => registerWorkspaceFileInDb(db, input), (result) => result.id, assertCurrent
+        );
+        documentId = row.id;
+      }
+      documentId ??= `file-document:${randomUUID()}`;
+      const workspaceId = owner?.id ?? null;
+      if (!db.prepare("SELECT 1 FROM retained_file_source_revisions WHERE workspace_id IS ? AND entity_id=? AND status='committed' LIMIT 1").get(workspaceId, documentId)) {
+        const assertCurrent = (owner && options.captureWorkspace?.(owner.path, false)) ?? (() => assertCommittedDatabaseReadAllowed(db));
+        const stage = await stageCatalogFileSource(db,{path:storedPath,workspaceRoot:owner?.path},assertCurrent);
+        assertCurrent();
+        stage?.({workspaceId,entityId:documentId});
+      }
       await publishIdentity({ documentId, path, dirty: false });
       return documentId;
     },
@@ -414,6 +466,28 @@ export function createNativeFileDocuments(options: {
         if (eligible.length !== 1)
           throw new Error('OUTSIDE_WORKSPACE: Choose one exact admitted project.');
       }
+      const lexical = resolveProjectFilePath(
+        eligible.map((project) => (requestedRoot ? { ...project, pinned: false } : project)),
+        path
+      );
+      const lexicalTable = isForgePackageMetaPath(lexical.absolutePath, 'table.json')
+        ? lexical
+        : null;
+      const assertTableProvenance = () => {
+        if (!lexicalTable) return;
+        let current = lexicalTable.folder.path;
+        const parts = relative(current, lexicalTable.absolutePath).split(/[\\/]/);
+        for (const [index, part] of ['', ...parts].entries()) {
+          if (part) current = join(current, part);
+          const entry = lstatSync(current);
+          if (
+            entry.isSymbolicLink() ||
+            (index === parts.length ? !entry.isFile() : !entry.isDirectory())
+          )
+            throw new Error('Table package paths must be physical files without symbolic links.');
+        }
+      };
+      assertTableProvenance();
       const normalizedInput = isAbsolute(path) ? workspaceMutationRootIdentity(path) : path;
       const resolved = resolveProjectFilePath(
         eligible.map((project) => (requestedRoot ? { ...project, pinned: false } : project)),
@@ -457,12 +531,15 @@ export function createNativeFileDocuments(options: {
             throw new Error('The document workspace enrollment changed before publication.');
         });
       const member = relative(canonical.root, canonical.candidate);
+      const protectedParts = ['..', '.git', '.forge', '.dnaforge', '.waypoint'];
+      const parts = member.split(/[\\/]/).map((part) => part.toLowerCase());
+      const tableHead =
+        isForgePackageMetaPath(member, 'table.json') &&
+        !parts.slice(0, -2).some((part) => protectedParts.includes(part));
       if (
         !member ||
         isAbsolute(member) ||
-        member
-          .split(/[\\/]/)
-          .some((part) => ['..', '.git', '.forge', '.dnaforge', '.waypoint'].includes(part))
+        (!tableHead && parts.some((part) => protectedParts.includes(part)))
       )
         throw new Error(
           'INTERNAL_PROJECT_PATH: Native project metadata is not an editable ordinary file.'
@@ -481,6 +558,7 @@ export function createNativeFileDocuments(options: {
         readOnly = true;
       }
       const assertCurrent = () => {
+        assertTableProvenance();
         assertEnrollment();
         if (findKnownWorkspaceRoot(options.db(), canonical.candidate) !== root || !enrolled())
           throw new Error('The owning project changed before the file command completed.');
@@ -518,10 +596,40 @@ export function createNativeFileDocuments(options: {
         await file.close();
       }
     },
-    async write(input, admission) {
+    async verifyTablePackage(admission, content) {
+      const verified = await readTablePackageInMain({
+        workspaceRoot: admission.workspaceRoot,
+        packageRoot: dirname(dirname(admission.path)),
+      });
+      admission.assertCurrent();
+      if (
+        workspaceMutationRootIdentity(verified.headPath) !==
+          workspaceMutationRootIdentity(admission.path) ||
+        verified.headText !== content
+      )
+        throw new Error('FILE_CHANGED: The table package changed while it was inspected.');
+    },
+    async write(input, admission, documentId) {
       await withKnownWorkspacePathMutation(options.db(), [input.path], async () => {
         admission.assertCurrent();
-        await writeTextFileAtomicInMain(input, { beforePublish: admission.assertCurrent });
+        if (isForgePackageMetaPath(input.path, 'table.json')) {
+          await publishTablePackageInMain(
+            {
+              workspaceRoot: admission.workspaceRoot,
+              packageRoot: dirname(dirname(input.path)),
+              head: parseTablePackageHead(input.content),
+              mode: 'replace',
+              expectedContentHash: input.expectedContentHash?.replace(/^sha256:/, ''),
+            },
+            { assertCurrent: admission.assertCurrent, db: options.db() }
+          );
+          return;
+        }
+        await writeWithBoundFileRetention(
+          options.db(),
+          { ...input, documentId, workspaceRoot:findKnownWorkspaceRoot(options.db(),input.path)??undefined,expectedSha256:input.expectedContentHash,blobRoot: join(options.profileDirectory(), 'retained-file-blobs') },
+          (mark) => writeTextFileAtomicInMain(input, { beforePublish: staged=>{admission.assertCurrent();mark(staged);} })
+        );
       });
     },
     async loadRecord(path) {

@@ -1,17 +1,22 @@
+import { emitDesktopEvent } from '../shared/desktop-event-bus';
+import { entityDiscoveryContract } from '../shared/ipc/entity-discovery.contract';
 import { notebookContract } from '../shared/ipc/notebook.contract';
 import { importReviewContract } from '../shared/ipc/import-review.contract';
 import { administrationContract } from '../shared/ipc/administration.contract';
 import { primerArtifactContract } from '../shared/ipc/primer-artifact.contract';
 import { sequenceAlignmentHistoryContract } from '../shared/ipc/sequence-alignment-history.contract';
 import { trackViewCommandsContract } from '../shared/ipc/track-view-commands.contract';
+import { sequenceDataLayersContract } from '../shared/ipc/sequence-data-layers.contract';
+import { contactSourcesContract } from '../shared/ipc/contact-sources.contract';
+import { comparisonSourcesContract } from '../shared/ipc/comparison-sources.contract';
 import { originalProjectContract } from '../shared/ipc/original-project.contract';
 import { organizationRegistryContract } from '../shared/ipc/organization-registry.contract';
 
 import { molecularDataContract } from '../shared/ipc/molecular-data.contract';
 import { scientificRecoveryContract } from '../shared/ipc/scientific-recovery.contract';
+import { workTasksContract } from '../shared/ipc/work-tasks.contract';
 import { scientificObjectsContract } from '../shared/ipc/scientific-objects.contract';
 import { agentFeedbackContract } from '../shared/ipc/agent-feedback.contract';
-import type { HostedAiBridge } from '../shared/hosted-ai-bridge';
 import type {
   GenomeSearchRequestControlV1,
   PlatformBridge,
@@ -19,7 +24,14 @@ import type {
 } from './types';
 import { createReferenceAssetsPlatformBridge } from './reference-assets';
 import { forwardGroup, type ClientOf } from '../shared/ipc/contract';
+import {
+  packMolecularDocument,
+  packedMolecularDocumentByteLength,
+  unpackMolecularDocument,
+} from '../shared/molecular-document';
+import { assertMolecularDocumentSize } from '../shared/molecular-storage';
 import { entityNavigationContract } from '../shared/ipc/entity-navigation.contract';
+import type { ElectronAPI } from '../preload/index.d';
 import {
   agentAttachmentsContract,
   agentCapabilitiesContract,
@@ -38,9 +50,11 @@ import {
   conversationLedgerContract,
   dbContract,
   dialogContract,
+  entityReconcileContract,
   fileAssociationsContract,
   fsContract,
   fsInlineReferenceTargetContract,
+  fsPackagesContract,
   genomeCredentialsContract,
   hostedAllowanceContract,
   internalFixturesContract,
@@ -56,11 +70,14 @@ import {
   remoteHostsContract,
   runtimeContract,
   runtimeMemoryPressureOverrideContract,
+  runtimeProvenanceContract,
   scientificDocumentsContract,
   shellContract,
   startupContract,
   terminalContract,
   thirdPartyNoticesContract,
+  trackStoreContract,
+  trackViewsContract,
   updateContract,
   windowContract,
   workspaceBrowserContract,
@@ -110,12 +127,7 @@ import {
 
 declare global {
   interface Window {
-    electronAPI: PlatformBridge & {
-      notebook: ClientOf<typeof notebookContract>;
-      workspace: ClientOf<typeof workspaceNativeDocumentsContract>;
-      hostedAi: HostedAiBridge;
-      fs: ClientOf<typeof fsContract> & ClientOf<typeof fsInlineReferenceTargetContract>;
-    };
+    electronAPI: ElectronAPI;
     __waypointTestAgentSession?: Partial<PlatformBridge['agentSession']>;
   }
 }
@@ -138,9 +150,7 @@ async function notifyNativePackageChange<T>(
   publication: Promise<T>
 ): Promise<T> {
   const result = await publication;
-  window.dispatchEvent(
-    new CustomEvent('waypoint:workspace-files-changed', { detail: { path: packageRoot } })
-  );
+  emitDesktopEvent("waypoint:workspace-files-changed", { path: packageRoot });
   return result;
 }
 
@@ -814,8 +824,8 @@ export const electronBridge: PlatformBridge = {
   runtime: {
     ...forwardGroup(runtimeContract, () => api().runtime),
     ...forwardGroup(runtimeMemoryPressureOverrideContract, () => api().runtime),
+    ...forwardGroup(runtimeProvenanceContract, () => api().runtime),
     getProfile: () => api().runtime.getProfile(),
-    getProvenance: () => api().runtime.getProvenance(),
   },
   molecularCatalog: forwardGroup(molecularCatalogContract, () => api().molecularCatalog),
   molecularData: forwardGroup(molecularDataContract, () => api().molecularData),
@@ -823,41 +833,13 @@ export const electronBridge: PlatformBridge = {
     ...forwardGroup(scientificDocumentsContract, () => api().scientificDocuments),
   },
   entityNavigation: forwardGroup(entityNavigationContract, () => api().entityNavigation),
+  workTasks: forwardGroup(workTasksContract, () => api().workTasks),
   scientificObjects: forwardGroup(scientificObjectsContract, () => api().scientificObjects),
   fileAssociations: forwardGroup(fileAssociationsContract, () => api().fileAssociations),
-  db: {
-    ...forwardGroup(dbContract, () => api().db),
-    select: (sql, params) => api().db.select(sql, params),
-    createChatTurnWithUserMessage: (input) => {
-      const create = api().db.createChatTurnWithUserMessage;
-      if (typeof create !== 'function') {
-        throw new Error('Electron preload did not expose atomic chat-turn creation.');
-      }
-      return create(input);
-    },
-    commitChatTurnTerminalState: (input) => {
-      const commit = api().db.commitChatTurnTerminalState;
-      if (typeof commit !== 'function') {
-        throw new Error('Electron preload did not expose atomic terminal chat-turn persistence.');
-      }
-      return commit(input);
-    },
-    deleteConversation: (id) => {
-      const remove = api().db.deleteConversation;
-      if (typeof remove !== 'function') {
-        throw new Error('Electron preload did not expose atomic conversation deletion.');
-      }
-      return remove(id);
-    },
-    deleteMessage: (id) => {
-      const remove = api().db.deleteMessage;
-      if (typeof remove !== 'function') {
-        throw new Error('Electron preload did not expose atomic message deletion.');
-      }
-      return remove(id);
-    },
-  },
+  db: forwardGroup(dbContract, () => api().db),
   importReview: forwardGroup(importReviewContract, () => api().importReview),
+  entityDiscovery: forwardGroup(entityDiscoveryContract, () => api().entityDiscovery),
+  entityReconcile: forwardGroup(entityReconcileContract, () => api().entityReconcile),
   notebook: forwardGroup(notebookContract, () => api().notebook),
   administration: forwardGroup(administrationContract, () => api().administration),
   lims: {
@@ -869,6 +851,7 @@ export const electronBridge: PlatformBridge = {
     ...forwardGroup(sequenceAlignmentHistoryContract, () => api().fs),
     ...forwardGroup(fsContract, () => api().fs),
     ...forwardGroup(fsInlineReferenceTargetContract, () => api().fs),
+    ...forwardGroup(fsPackagesContract, () => api().fs),
     publishSequenceUserAttachmentMutation: (input) =>
       notifyNativePackageChange(
         input.packageRoot,
@@ -888,35 +871,11 @@ export const electronBridge: PlatformBridge = {
       notifyNativePackageChange(input.packageRoot, api().fs.appendSequenceEvidenceState(input)),
     writeWorkspaceBinaryFileAtomic: (input) => api().fs.writeWorkspaceBinaryFileAtomic(input),
     writeWorkspaceTextFileAtomic: (input) => api().fs.writeWorkspaceTextFileAtomic(input),
-    publishNotebookPackageV2InMain: (input) => api().fs.publishNotebookPackageV2InMain!(input),
-    migrateNotebookPackageAtPathInMain: (input) =>
-      api().fs.migrateNotebookPackageAtPathInMain!(input),
-    prepareNotebookPackageRenameInMain: (input) =>
-      api().fs.prepareNotebookPackageRenameInMain!(input),
-    recoverNotebookPackageRenameIfNeededInMain: (input) =>
-      api().fs.recoverNotebookPackageRenameIfNeededInMain!(input),
-    packageSequenceFile: (filePath, options) => api().fs.packageSequenceFile!(filePath, options),
-    createPackageScratch: (packageRoot, mutationToken) => {
-      const create = api().fs.createPackageScratch;
-      if (!create) throw new Error('Package scratch capability creation is unavailable.');
-      return create(packageRoot, mutationToken);
-    },
-    removePackageScratch: (cleanupToken) => {
-      const remove = api().fs.removePackageScratch;
-      if (!remove) throw new Error('Package scratch capability cleanup is unavailable.');
-      return remove(cleanupToken);
-    },
-    renamePackageScratchMember: (cleanupToken, oldPath, newPath) => {
-      const renameMember = api().fs.renamePackageScratchMember;
-      if (!renameMember) throw new Error('Package scratch member rename is unavailable.');
-      return renameMember(cleanupToken, oldPath, newPath);
-    },
   },
   pdf: forwardGroup(pdfContract, () => api().pdf!),
   dialog: forwardGroup(dialogContract, () => api().dialog),
   terminal: {
     ...forwardGroup(terminalContract, () => api().terminal!),
-    focus: (id) => api().terminal!.focus?.(id) ?? Promise.resolve(),
     paste: (id, warnMultiline) => api().terminal!.paste(id, warnMultiline),
   },
   remoteHosts: forwardGroup(remoteHostsContract, () => api().remoteHosts),
@@ -928,22 +887,27 @@ export const electronBridge: PlatformBridge = {
   },
   path: forwardGroup(pathContract, () => api().path),
   trackViewCommands: forwardGroup(trackViewCommandsContract, () => api().trackViewCommands),
+  sequenceDataLayers: forwardGroup(sequenceDataLayersContract, () => api().sequenceDataLayers),
+  contactSources: forwardGroup(contactSourcesContract, () => api().contactSources),
+  comparisonSources: forwardGroup(comparisonSourcesContract, () => api().comparisonSources),
   trackViews: {
     command: (request) => api().trackViewCommands.run(request),
-    locations: () => api().trackViews.locations(),
-    list: () => api().trackViews.list(),
-    read: (id) => api().trackViews.read(id),
-    save: (request) => api().trackViews.save(request),
+    ...forwardGroup(trackViewsContract, () => api().trackViews),
   },
-  molecularDocuments: forwardGroup(molecularDocumentsContract, () => api().molecularDocuments),
-  trackStore: {
-    root: () => api().trackStore.root(),
-    listAssemblies: () => api().trackStore.listAssemblies(),
-    listTracks: (accession) => api().trackStore.listTracks(accession),
-    readMeta: (ref) => api().trackStore.readMeta(ref),
-    readTrackFile: (ref) => api().trackStore.readTrackFile(ref),
-    refresh: () => api().trackStore.refresh(),
+  molecularDocuments: {
+    ...forwardGroup(molecularDocumentsContract, () => api().molecularDocuments),
+    read: async (request) => {
+      const saved = await api().molecularDocuments.read(request);
+      return { ...saved, document: unpackMolecularDocument(saved.document) };
+    },
+    save: async (request) => {
+      const document = packMolecularDocument(request.document);
+      assertMolecularDocumentSize(packedMolecularDocumentByteLength(document));
+      const saved = await api().molecularDocuments.save({ ...request, document });
+      return { ...saved, document: unpackMolecularDocument(saved.document) };
+    },
   },
+  trackStore: forwardGroup(trackStoreContract, () => api().trackStore),
   referenceAssets: createReferenceAssetsPlatformBridge(() => api().referenceAssets),
   workspace: {
     ...forwardGroup(originalProjectContract, () => api().workspace),
@@ -966,6 +930,8 @@ export const electronBridge: PlatformBridge = {
     readAssemblyOverviewTexture: (request) => api().genome.readAssemblyOverviewTexture(request),
     readAssemblyAnnotationRasterV2: (request) =>
       api().genome.readAssemblyAnnotationRasterV2(request),
+    prepareAssemblyAnnotationAppearanceV1: (request) =>
+      api().genome.prepareAssemblyAnnotationAppearanceV1(request),
     readAssemblyCompiledBroadRasterManifestV1: (request) =>
       api().genome.readAssemblyCompiledBroadRasterManifestV1(request),
     readAssemblyCompiledBroadRasterCellsV1: (request) =>
@@ -1059,18 +1025,15 @@ export const electronBridge: PlatformBridge = {
     respondRenderValidation: (requestId, response) =>
       api().benchlingMigration.respondRenderValidation(requestId, response),
   },
-  agentSdk: {
-    ...forwardGroup(agentSdkMcpHttpListenerContract, () => api().agentSdk),
-    ...forwardGroup(agentSdkContract, () => api().agentSdk),
-    detect: (pathOverrides) => api().agentSdk.detect(pathOverrides),
-    getHelperLifecycleSnapshot: () => api().agentSdk.getHelperLifecycleSnapshot(),
-    getExternalMcpRegistration: () => api().agentSdk.getExternalMcpRegistration(),
-    refreshExternalMcpRegistration: () => api().agentSdk.refreshExternalMcpRegistration(),
-    probeMatrix: () => api().agentSdk.probeMatrix(),
-    cancelQuery: (queryId) => api().agentSdk.cancelQuery(queryId),
-    authenticate: (transport, options) => api().agentSdk.authenticate(transport, options),
-    query: (transport, prompt, options) => api().agentSdk.query(transport, prompt, options),
-  },
+  agentSdk: Object.defineProperties(
+    {},
+    {
+      ...Object.getOwnPropertyDescriptors(
+        forwardGroup(agentSdkMcpHttpListenerContract, () => api()?.agentSdk)
+      ),
+      ...Object.getOwnPropertyDescriptors(forwardGroup(agentSdkContract, () => api()?.agentSdk)),
+    }
+  ) as PlatformBridge['agentSdk'],
   agentCapabilities: forwardGroup(agentCapabilitiesContract, () => api().agentCapabilities),
   agentAttachments: forwardGroup(agentAttachmentsContract, () => api().agentAttachments),
   agentSession: {

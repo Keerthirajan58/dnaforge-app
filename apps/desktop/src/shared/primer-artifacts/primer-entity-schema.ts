@@ -1,17 +1,18 @@
+import { temporalFieldValue, temporalFieldDraft } from '../registry-temporal-input';
 import {
   LIMS_BUILTIN_ENTITY_SCHEMAS,
   type LimsFieldDefinition,
   type LimsSchemaDefinitionView,
-} from '../lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 import {
   BUILTIN_PRIMER_SCHEMA_ID,
   BUILTIN_PRIMER_SCHEMA_REVISION_ID,
   BUILTIN_RNA_OLIGO_SCHEMA_ID,
   BUILTIN_RNA_OLIGO_SCHEMA_REVISION_ID,
   type PrimerEntitySchemaSnapshot,
-} from './primer-artifact';
-import type { OligoOrderType } from './oligo-order-type';
-import { PRIMER_MANAGED_SCHEMA_FIELD_KEYS } from './primer-schema-contract';
+} from '@waypoint/scientific-artifacts/shared/primers/primer-artifact';
+import type { OligoOrderType } from '@waypoint/scientific-artifacts/shared/primers/oligo-order-type';
+import { PRIMER_MANAGED_SCHEMA_FIELD_KEYS } from '@waypoint/scientific-artifacts/shared/primers/primer-schema-contract';
 
 export function builtinPrimerSchemaView(
   orderType: OligoOrderType = 'dna'
@@ -86,8 +87,16 @@ export function editablePrimerSchemaFields(
 
 export function parsePrimerSchemaFieldValue(
   field: LimsFieldDefinition,
-  value: string | boolean
+  value: string | boolean,
+  original?: unknown
 ): unknown {
+  if (
+    (field.type === 'date' || field.type === 'datetime') &&
+    original !== undefined &&
+    value === temporalFieldDraft(original)
+  )
+    return original;
+  if (field.type === 'datetime') return temporalFieldValue('datetime', String(value)) ?? undefined;
   if (field.type === 'boolean') return value === true;
   const text = String(value).trim();
   if (!text) return undefined;

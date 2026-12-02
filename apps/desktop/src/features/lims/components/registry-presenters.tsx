@@ -1,6 +1,7 @@
+import { entityKindLabel } from '@waypoint/scientific-artifacts/shared/entity-types';
 import { iconForEntityKind } from '../../../components/icons';
 import { RegistryOpenButton } from './registry/RegistryOpenButton';
-import type { ProjectableEntitySchemaRevisionSnapshot } from '../../../shared/entity-schema';
+import type { ProjectableEntitySchemaRevisionSnapshot } from '@waypoint/scientific-artifacts/shared/entity-schema';
 import {
   formatLimsRelationshipType,
   type InlineDnaSequenceRef,
@@ -11,7 +12,7 @@ import {
   type LimsRegistryOpenTarget,
   type LimsRegistrationStatus,
   type LimsRegistrySummary,
-} from '../../../shared/lims';
+} from '@waypoint/scientific-artifacts/shared/lims';
 
 const REGISTRY_UPDATED_FORMATTER = new Intl.DateTimeFormat('en-US', {
   month: 'short',
@@ -280,7 +281,7 @@ export function RegistryLinkedRecordRow({
         onClick={onPreview}
         className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
       >
-        <span className="text-fg-subtle">{iconForLimsKind(entry.entity.kind)}</span>
+        <span>{iconForLimsKind(entry.entity.kind)}</span>
         <div className="min-w-0">
           <div className="truncate text-fg">{entry.entity.name}</div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[10px] uppercase text-fg-subtle">
@@ -335,56 +336,5 @@ export function iconForLimsKind(kind: string, className = 'h-3.5 w-3.5 flex-shri
   return iconForEntityKind(kind, className);
 }
 
-export function registryTypeLabel(kind: string): string {
-  if (kind === 'genome') return 'assembly';
-  if (kind === 'track-view') return 'track view';
-  if (kind === 'molecular-document') return 'molecular views';
-  return kind;
-}
-
-export function singularKindLabel(kind: string): string {
-  switch (kind) {
-    case 'sequence':
-      return 'DNA sequence';
-    case 'oligo':
-      return 'DNA oligo';
-    case 'rna_oligo':
-      return 'RNA oligo';
-    case 'plasmid':
-      return 'plasmid';
-    case 'genome':
-      return 'assembly';
-    case 'chromosome':
-      return 'chromosome';
-    case 'strain':
-      return 'strain';
-    case 'organism':
-      return 'organism';
-    case 'protein':
-      return 'protein';
-    case 'dna_sequence':
-      return 'DNA sequence';
-    case 'rna_sequence':
-      return 'RNA sequence';
-    case 'track-view':
-      return 'track view';
-    case 'molecular-document':
-      return 'molecular document';
-    case 'guide_rna':
-      return 'guide RNA';
-    case 'allele':
-      return 'allele';
-    case 'locus':
-      return 'locus';
-    case 'part':
-      return 'part';
-    case 'fragment':
-      return 'fragment';
-    case 'marker':
-      return 'marker';
-    case 'external_ref':
-      return 'external reference';
-    default:
-      return kind;
-  }
-}
+export const registryTypeLabel = entityKindLabel;
+export { registryImportKindNoun as singularKindLabel } from '../../../shared/registry-artifacts/open-sequence-kind';

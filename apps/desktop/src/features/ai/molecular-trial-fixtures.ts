@@ -2,8 +2,8 @@ import {
   coordinateDigest,
   validateMolecularViewCoordinates,
   type MolecularView,
-} from '../page/public/embeds/structure3d/molecularView';
-import type { Structure3dAttrs } from '../page/public/embeds/structure3d/types';
+} from '../page/embeds/structure3d/utils/molecularView';
+import type { Structure3dAttrs } from '../page/embeds/structure3d/types';
 import {
   molecularSceneCameraSignature,
   molecularSceneStructureSignature,
@@ -109,7 +109,7 @@ export async function assertFreshMolecularTrialAttributes(
     },
     ...assets.map((asset) => ({
       uri: asset.name,
-      format: asset.format,
+      format: textCoordinates(asset).format,
       params: fixedStructureParams(attrs.molViewSpec!, asset.name),
     })),
   ];

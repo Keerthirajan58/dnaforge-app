@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..agent_design_authority import design_authoring_scope
+from ..agent.design_authority import design_authoring_scope
 from .job_manager import get_job_manager
 from .tool_registry import ToolReplayPolicy, agent_tool_registry
 from .tool_validation import schema_validator, validate_tool_value
@@ -47,6 +47,7 @@ async def dispatch_tool(
         args=args,
         audit_parameters=registered.audit_parameters(args),
         handler=registered.handler,
+        completion_owner=registered.action_completion_owner(args),
         agent_identity_id=agent_identity_id,
         agent_capabilities=agent_capabilities,
         idempotency_key=idempotency_key,

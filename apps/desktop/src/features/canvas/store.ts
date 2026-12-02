@@ -3,6 +3,8 @@ import { persist } from 'zustand/middleware';
 import { isKnownTabType, TAB_TYPES } from './types';
 import type {
   Tab,
+  CanvasTabIdentity,
+  TabUpdates,
   TabType,
   TabViewState,
   PanelState,
@@ -18,12 +20,12 @@ import {
   shouldRevalidateFileTabOnReopen,
   sameFileTabReadAuthority,
 } from './oversize-scan';
-import { pathIsAtOrUnder, rebasePath } from '../../shared/path-boundary';
+import { pathIsAtOrUnder, rebasePath } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import { looksLikeWorkspacePath } from '../../shared/resolve-entity-path';
 import {
   sequenceDocumentKey,
   type SequenceDocumentRef,
-} from '../../shared/managed-sequence-document';
+} from '@waypoint/scientific-artifacts/shared/managed-sequence-document';
 import {
   isEphemeralArtifactDraft,
   isTabDirty,
@@ -31,6 +33,7 @@ import {
 } from './artifact-document-lifecycle';
 import { recordSequenceTabCloseGesture } from '../../shared/tab-close-gesture';
 import { cancelPendingPdfRead } from '../pdf/public/pending-read';
+import { useStructure3dStore } from '../page/embeds/structure3d/store';
 import { sequenceDisplayName } from '../../shared/sequence-presentation';
 import { newCanvasNavigationOperation, observeCanvasLayout } from './navigation-observation';
 
@@ -63,8 +66,14 @@ function assertKnownTabType(tab: Pick<Tab, 'type'>): void {
   );
 }
 
-function assertLogicalSequenceTab(tab: Pick<Tab, 'type' | 'entityId' | 'sequenceDocument'>): void {
-  if (tab.type !== 'sequence') return;
+function assertLogicalSequenceTab(
+  tab: Pick<Tab, 'type' | 'entityId' | 'sequenceDocument' | 'assemblyEditDesignId'>
+): void {
+  if (tab.type !== 'sequence') {
+    if (tab.sequenceDocument || tab.assemblyEditDesignId)
+      throw new Error('Only sequence tabs accept a sequence document or assembly edit session.');
+    return;
+  }
   if (looksLikeWorkspacePath(tab.entityId)) {
     throw new Error(
       `Sequence tabs require a logical document ID; a filesystem path was supplied: ${tab.entityId}`
@@ -78,6 +87,68 @@ function assertLogicalSequenceTab(tab: Pick<Tab, 'type' | 'entityId' | 'sequence
   }
 }
 
+function assertPresentationUpdates(updates: TabUpdates): void {
+  for (const key of ['id', 'type', 'entityId', 'sequenceDocument', 'assemblyEditDesignId']) {
+    if (Object.hasOwn(updates, key))
+      throw new Error(`Use a canvas identity or assembly-edit command to change ${key}.`);
+  }
+}
+
+function retargetTabDocument(tab: Tab, identity: CanvasTabIdentity, updates: TabUpdates): Tab {
+  assertPresentationUpdates(updates);
+  const entityId =
+    identity.type === 'sequence'
+      ? sequenceDocumentKey(identity.sequenceDocument)
+      : identity.entityId;
+  const next: Tab = {
+    ...tab,
+    ...(tab.type !== identity.type
+      ? {
+          viewState: undefined,
+          pendingViewState: undefined,
+          loadStatus: undefined,
+          initialStructureAttrs: undefined,
+          molecularViewReferenceId: undefined,
+          structureInspection: undefined,
+          predictionResult: undefined,
+          proteinRunPreview: undefined,
+          artifactDocument: undefined,
+          recoveredDraft: undefined,
+          tableDocument: undefined,
+        }
+      : {}),
+    ...(identity.type !== 'sequence'
+      ? {
+          indexedGenome: undefined,
+          trackView: undefined,
+          openingTrackViewPath: undefined,
+          initialAnnotationMapperPolicy: undefined,
+          legacyMigrationRead: undefined,
+          legacyFasta: undefined,
+          quickLookSource: undefined,
+          previewReceipt: undefined,
+        }
+      : {}),
+    type: identity.type,
+    entityId,
+    structureRenderError:
+      tab.type === identity.type && tab.entityId === entityId
+        ? tab.structureRenderError
+        : undefined,
+    sourceFileView:
+      identity.type === tab.type && entityId === tab.entityId ? tab.sourceFileView : undefined,
+    sequenceDocument: identity.type === 'sequence' ? identity.sequenceDocument : undefined,
+    assemblyEditDesignId:
+      tab.type === identity.type && tab.entityId === entityId
+        ? tab.assemblyEditDesignId
+        : undefined,
+    ...updates,
+  };
+  assertKnownTabType(next);
+  assertLogicalSequenceTab(next);
+  return normalizeSequenceTab({ ...next, ...normalizeIndexedGenomeUpdate(tab, updates) });
+}
+
 const MAX_RECENTLY_CLOSED = 20;
 
 function pushRecentlyClosed(
@@ -85,7 +156,12 @@ function pushRecentlyClosed(
   entries: RecentlyClosedTab[]
 ): RecentlyClosedTab[] {
   const base = existing ?? [];
-  const recoverableEntries = entries.filter((entry) => shouldRememberClosedTab(entry.tab));
+  const recoverableEntries = entries
+    .filter((entry) => shouldRememberClosedTab(entry.tab))
+    .map(({ tab: { structureRenderError: _renderError, ...tab }, ...entry }) => ({
+      ...entry,
+      tab,
+    }));
   if (recoverableEntries.length === 0) return base;
   const next = [...base, ...recoverableEntries];
   return next.length > MAX_RECENTLY_CLOSED ? next.slice(next.length - MAX_RECENTLY_CLOSED) : next;
@@ -95,6 +171,14 @@ function recordRemovedTabs(tabs: readonly Tab[]): void {
   for (const tab of tabs) {
     if (tab.type === 'sequence') recordSequenceTabCloseGesture(tab.id);
     if (tab.type === 'pdf') cancelPendingPdfRead(tab.id);
+    if (tab.type === 'structure') {
+      useStructure3dStore
+        .getState()
+        ?.clearStructureToolState?.(
+          tab.entityId,
+          tab.initialStructureAttrs?.structureViewIdentity?.structureViewId
+        );
+    }
   }
 }
 const LEGACY_CHAT_CONVERSATION_IDS = new Set(['agent-trace-cli-conversation']);
@@ -107,7 +191,7 @@ function promoteOpenTab(
   getState: () => {
     findTab: (type: TabType, entityId: string) => { panelId: string; tabId: string } | null;
     closeTab: (panelId: string, tabId: string) => void;
-    updateTab: (panelId: string, tabId: string, updates: Partial<Tab>) => void;
+    retargetTab: CanvasActions['retargetTab'];
     setActiveTab: (panelId: string, tabId: string) => void;
     panels: Record<string, PanelState>;
   },
@@ -139,13 +223,16 @@ function promoteOpenTab(
     getState().closeTab(duplicate.panelId, duplicate.tabId);
   }
 
-  getState().updateTab(source.panelId, source.tabId, {
-    type: input.toType,
-    entityId: input.toEntityId,
-    label: input.label,
-    viewState: {},
-    ...(input.sequenceDocument ? { sequenceDocument: input.sequenceDocument } : {}),
-  });
+  if (input.toType === 'sequence' && !input.sequenceDocument)
+    throw new Error('Sequence promotion requires a document reference.');
+  getState().retargetTab(
+    source.panelId,
+    source.tabId,
+    input.toType === 'sequence'
+      ? { type: 'sequence', sequenceDocument: input.sequenceDocument! }
+      : { type: input.toType, entityId: input.toEntityId },
+    { label: input.label, viewState: {} }
+  );
   getState().setActiveTab(source.panelId, source.tabId);
   return source.tabId;
 }
@@ -295,7 +382,7 @@ type LegacyDraftTab = Tab & {
   primerDraft?: {
     workspaceRoot: string;
     destinationPath: string;
-    orderType?: import('../primers/public/oligo-order-type').OligoOrderType;
+    orderType?: import('../primers/oligo-order-type').OligoOrderType;
     artifactPath?: string;
   };
   proteinDraft?: { workspaceRoot: string; destinationPath: string };
@@ -343,7 +430,8 @@ function repairArtifactDocumentTabs(state: CanvasState): CanvasState {
 
 export function partializeCanvasState(
   state: CanvasState & CanvasActions
-): Pick<CanvasState, 'panels' | 'layout' | 'focusedPanelId'> {
+): Pick<CanvasState, 'panels' | 'layout' | 'focusedPanelId'> &
+  Partial<Pick<CanvasState, 'recentlyClosed'>> {
   const durable = repairArtifactDocumentTabs(removeLegacyReferenceLibraryTabs(state));
 
   const panels = Object.fromEntries(
@@ -351,7 +439,8 @@ export function partializeCanvasState(
       id,
       {
         ...panel,
-        tabs: panel.tabs.map(({ assemblyEditDesignId: _editMode, ...tab }) => {
+        tabs: panel.tabs.map(({ assemblyEditDesignId: _editMode, ...entry }) => {
+          const { structureRenderError: _renderError, ...tab } = entry;
           if (tab.type !== 'structure') return tab;
           const attrs = tab.initialStructureAttrs;
           if (attrs?.molecularDocumentPath)
@@ -378,10 +467,14 @@ export function partializeCanvasState(
       },
     ])
   );
+  const recentlyClosed = (durable.recentlyClosed ?? []).filter(
+    ({ tab }) => tab.quickLookSource || tab.sourceFileView?.location === 'external'
+  );
   return {
     panels,
     layout: durable.layout,
     focusedPanelId: durable.focusedPanelId,
+    ...(recentlyClosed.length ? { recentlyClosed } : {}),
   };
 }
 
@@ -614,8 +707,20 @@ export interface CanvasActions {
   openTab: (panelId: string, tab: Omit<Tab, 'id'>) => string;
   closeTab: (panelId: string, tabId: string) => void;
   setActiveTab: (panelId: string, tabId: string) => void;
-  updateTab: (panelId: string, tabId: string, updates: Partial<Tab>) => void;
-  updateTabByEntityId: (entityId: string, updates: Partial<Tab>) => void;
+  updateTab: (panelId: string, tabId: string, updates: TabUpdates) => void;
+  updateTabByEntityId: (entityId: string, updates: TabUpdates) => void;
+  retargetTab: (
+    panelId: string,
+    tabId: string,
+    identity: CanvasTabIdentity,
+    updates?: TabUpdates
+  ) => void;
+  retargetTabsByEntityId: (
+    entityId: string,
+    identity: CanvasTabIdentity,
+    updates?: TabUpdates
+  ) => void;
+  setSequenceAssemblyEdit: (panelId: string, tabId: string, designId: string | null) => void;
 
   retargetTabsUnderPath: (oldPath: string, newPath: string) => void;
   setTabViewState: (panelId: string, tabId: string, viewState: Partial<TabViewState>) => void;
@@ -767,6 +872,7 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
               tabData.initialStructureAttrs !== undefined &&
               tabData.initialStructureAttrs !== existingTab.initialStructureAttrs;
             const shouldRefreshSourceMetadata =
+              (tabData.entityKind !== undefined && tabData.entityKind !== existingTab.entityKind) ||
               (tabData.sourceFileName !== undefined &&
                 tabData.sourceFileName !== existingTab.sourceFileName) ||
               (tabData.readOnly !== undefined && tabData.readOnly !== existingTab.readOnly);
@@ -783,6 +889,9 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
                                 ...tab,
                                 ...(shouldRefreshInitialStructureAttrs
                                   ? { initialStructureAttrs: tabData.initialStructureAttrs }
+                                  : {}),
+                                ...(tabData.entityKind !== undefined
+                                  ? { entityKind: tabData.entityKind }
                                   : {}),
                                 ...(tabData.sourceFileName !== undefined
                                   ? { sourceFileName: tabData.sourceFileName }
@@ -901,6 +1010,7 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
       },
 
       updateTab: (panelId, tabId, updates) => {
+        assertPresentationUpdates(updates);
         debugLog('[CanvasStore] updateTab called:', {
           panelId,
           tabId,
@@ -937,6 +1047,7 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
       },
 
       updateTabByEntityId: (entityId, updates) => {
+        assertPresentationUpdates(updates);
         set((state) => {
           let changed = false;
           const panels = { ...state.panels };
@@ -963,6 +1074,66 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
             }
           }
           return changed ? { panels } : state;
+        });
+      },
+
+      retargetTab: (panelId, tabId, identity, updates = {}) => {
+        set((state) => {
+          const panel = state.panels[panelId];
+          if (!panel) return state;
+          const tab = panel.tabs.find((candidate) => candidate.id === tabId);
+          if (!tab) return state;
+          const next = retargetTabDocument(tab, identity, updates);
+          return {
+            panels: {
+              ...state.panels,
+              [panelId]: {
+                ...panel,
+                tabs: panel.tabs.map((candidate) => (candidate.id === tabId ? next : candidate)),
+              },
+            },
+          };
+        });
+      },
+
+      retargetTabsByEntityId: (entityId, identity, updates = {}) => {
+        set((state) => {
+          const panels = { ...state.panels };
+          let changed = false;
+          for (const [panelId, panel] of Object.entries(state.panels)) {
+            if (!panel.tabs.some((tab) => tab.entityId === entityId)) continue;
+            panels[panelId] = {
+              ...panel,
+              tabs: panel.tabs.map((tab) =>
+                tab.entityId === entityId ? retargetTabDocument(tab, identity, updates) : tab
+              ),
+            };
+            changed = true;
+          }
+          return changed ? { panels } : state;
+        });
+      },
+
+      setSequenceAssemblyEdit: (panelId, tabId, designId) => {
+        set((state) => {
+          const panel = state.panels[panelId];
+          const tab = panel?.tabs.find((candidate) => candidate.id === tabId);
+          if (!tab) return state;
+          if (tab.type !== 'sequence') throw new Error('Assembly editing requires a sequence tab.');
+          if (tab.assemblyEditDesignId === (designId ?? undefined)) return state;
+          return {
+            panels: {
+              ...state.panels,
+              [panelId]: {
+                ...panel,
+                tabs: panel.tabs.map((candidate) =>
+                  candidate.id === tabId
+                    ? { ...candidate, assemblyEditDesignId: designId ?? undefined }
+                    : candidate
+                ),
+              },
+            },
+          };
         });
       },
 
@@ -1710,10 +1881,29 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
         const existingTab = findTab(type, entityId);
         if (existingTab) {
           if (initialStructureAttrs !== undefined || options !== undefined) {
-            updateTab(existingTab.panelId, existingTab.tabId, {
+            const { sequenceDocument, assemblyEditDesignId, ...presentation } = options ?? {};
+            const updates = {
               ...(initialStructureAttrs !== undefined ? { initialStructureAttrs } : {}),
-              ...options,
-            });
+              ...presentation,
+            };
+            if (sequenceDocument) {
+              if (type !== 'sequence')
+                throw new Error('Only sequence tabs accept a document reference.');
+              get().retargetTab(
+                existingTab.panelId,
+                existingTab.tabId,
+                { type: 'sequence', sequenceDocument },
+                updates
+              );
+            } else {
+              updateTab(existingTab.panelId, existingTab.tabId, updates);
+            }
+            if (options && Object.hasOwn(options, 'assemblyEditDesignId'))
+              get().setSequenceAssemblyEdit(
+                existingTab.panelId,
+                existingTab.tabId,
+                assemblyEditDesignId ?? null
+              );
           }
           focusPanel(existingTab.panelId);
           get().setActiveTab(existingTab.panelId, existingTab.tabId);
@@ -2041,10 +2231,14 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
           }
 
           if (legacyChatTab) {
-            state.updateTab(legacyChatTab.panelId, legacyChatTab.tabId, {
-              entityId: convId,
-              label: legacyChatTab.label || 'New Chat',
-            });
+            state.retargetTab(
+              legacyChatTab.panelId,
+              legacyChatTab.tabId,
+              { type: 'chat', entityId: convId },
+              {
+                label: legacyChatTab.label || 'New Chat',
+              }
+            );
             state.focusPanel(legacyChatTab.panelId);
             state.setActiveTab(legacyChatTab.panelId, legacyChatTab.tabId);
             return { tabId: legacyChatTab.tabId, conversationId: convId, isNew: true };
@@ -2083,10 +2277,14 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
         for (const panelId of orderedPanelIds) {
           const chatTab = state.panels[panelId]?.tabs.find((t) => t.type === 'chat');
           if (chatTab) {
-            state.updateTab(panelId, chatTab.id, {
-              entityId: conversationId,
-              label: chatTab.label || 'New Chat',
-            });
+            state.retargetTab(
+              panelId,
+              chatTab.id,
+              { type: 'chat', entityId: conversationId },
+              {
+                label: chatTab.label || 'New Chat',
+              }
+            );
             state.focusPanel(panelId);
             state.setActiveTab(panelId, chatTab.id);
             return { tabId: chatTab.id, conversationId, isNew: false };
@@ -2130,10 +2328,14 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
             (tab) => tab.id === reusable.tabId
           );
           if (reusableTab?.entityId !== conversationId) {
-            state.updateTab(reusable.panelId, reusable.tabId, {
-              entityId: conversationId,
-              label: reusableTab?.label || 'New Chat',
-            });
+            state.retargetTab(
+              reusable.panelId,
+              reusable.tabId,
+              { type: 'chat', entityId: conversationId },
+              {
+                label: reusableTab?.label || 'New Chat',
+              }
+            );
           }
           if (reusable.panelId !== targetPanelId) {
             state.moveTab(reusable.panelId, targetPanelId, reusable.tabId);
@@ -2182,66 +2384,88 @@ export const useCanvasStore = create<CanvasState & CanvasActions>()(
         );
         if (targetPanels.length === 0) return;
 
+        pendingOversizeScanPanels = targetPanels;
         queueMicrotask(() => {
-          useCanvasStore.setState({ oversizeScanComplete: false });
-          void (async () => {
-            try {
-              const { initPlatform, platform } = await import('../../platform');
-              const { getSetting } = await import('../../db');
-              const { WORKSPACE_PATH_KEY } = await import('../../hooks/useWorkspace');
-              const { resolveFilePathWithPersistedWorkspace } =
-                await import('../../hooks/resolveFilePath');
-              await initPlatform();
-
-              const persistedWorkspaceRoot = await getSetting(WORKSPACE_PATH_KEY);
-              const stat = (path: string): Promise<{ size: number } | null> =>
-                platform()
-                  .fs.stat(resolveFilePathWithPersistedWorkspace(path, persistedWorkspaceRoot))
-                  .then((s) => ({ size: s.size }))
-                  .catch((err) => {
-                    if (isMissingFileError(err)) return null;
-                    throw err;
-                  });
-
-              const scannedByPanel: Record<string, Tab[]> = {};
-              const { resolveSequenceDocument } =
-                await import('../sequence/public/sequence-document-repository');
-              const resolveSequenceSource = async (
-                ref: NonNullable<Tab['sequenceDocument']>
-              ): Promise<string> => (await resolveSequenceDocument(ref)).sourcePath;
-              await Promise.all(
-                targetPanels.map(async ([panelId, panel]) => {
-                  scannedByPanel[panelId] = await scanTabsForOversize(
-                    panel.tabs,
-                    stat,
-                    resolveSequenceSource
-                  );
-                })
-              );
-
-              const { logOversizedDecision } =
-                await import('../sequence/public/oversized-telemetry');
-              const { extBucket, sizeBucket } = await import('../../shared/oversized-guard');
-              for (const tabs of Object.values(scannedByPanel)) {
-                for (const t of tabs) {
-                  if (t.loadStatus === 'deferred-oversized') {
-                    logOversizedDecision({
-                      extBucket: extBucket(t.entityId),
-                      sizeBucket: sizeBucket(t.fileSizeBytes ?? 0),
-                      decision: 'deferred-on-rehydrate',
-                    });
-                  }
-                }
-              }
-
-              useCanvasStore.getState().applyOversizeScan(scannedByPanel);
-            } catch (err) {
-              debugWarn('[Canvas] Oversize scan failed, unblocking content', err);
-              useCanvasStore.setState({ oversizeScanComplete: true });
-            }
-          })();
+          if (!oversizeScanStarted) {
+            useCanvasStore.setState({ oversizeScanComplete: false });
+          }
         });
       },
     }
   )
 );
+
+let pendingOversizeScanPanels: Array<[string, PanelState]> | null = null;
+let oversizeScanStarted = false;
+
+export async function runCanvasOversizeScan(): Promise<void> {
+  if (oversizeScanStarted) return;
+  const targetPanels =
+    pendingOversizeScanPanels ??
+    Object.entries(useCanvasStore.getState().panels).filter(([, panel]) =>
+      panel.tabs.some((tab) => fileBackedTabPath(tab) !== null)
+    );
+  pendingOversizeScanPanels = null;
+  if (targetPanels.length === 0) {
+    if (!useCanvasStore.getState().oversizeScanComplete) {
+      useCanvasStore.setState({ oversizeScanComplete: true });
+    }
+    return;
+  }
+  oversizeScanStarted = true;
+  if (useCanvasStore.getState().oversizeScanComplete) {
+    useCanvasStore.setState({ oversizeScanComplete: false });
+  }
+  try {
+    const { initPlatform, platform } = await import('../../platform');
+    const { getSetting } = await import('../../db');
+    const { WORKSPACE_PATH_KEY } = await import('../../hooks/useWorkspace');
+    const { resolveFilePathWithPersistedWorkspace } = await import('../../hooks/resolveFilePath');
+    await initPlatform();
+
+    const persistedWorkspaceRoot = await getSetting(WORKSPACE_PATH_KEY);
+    const stat = (path: string): Promise<{ size: number } | null> =>
+      platform()
+        .fs.stat(resolveFilePathWithPersistedWorkspace(path, persistedWorkspaceRoot))
+        .then((s) => ({ size: s.size }))
+        .catch((err) => {
+          if (isMissingFileError(err)) return null;
+          throw err;
+        });
+
+    const scannedByPanel: Record<string, Tab[]> = {};
+    const { resolveSequenceDocument } =
+      await import('../sequence/sequence-document-repository');
+    const resolveSequenceSource = async (
+      ref: NonNullable<Tab['sequenceDocument']>
+    ): Promise<string> => (await resolveSequenceDocument(ref)).sourcePath;
+    await Promise.all(
+      targetPanels.map(async ([panelId, panel]) => {
+        scannedByPanel[panelId] = await scanTabsForOversize(
+          panel.tabs,
+          stat,
+          resolveSequenceSource
+        );
+      })
+    );
+
+    const { logOversizedDecision } = await import('../sequence/oversized-telemetry');
+    const { extBucket, sizeBucket } = await import('../../shared/oversized-guard');
+    for (const tabs of Object.values(scannedByPanel)) {
+      for (const t of tabs) {
+        if (t.loadStatus === 'deferred-oversized') {
+          logOversizedDecision({
+            extBucket: extBucket(t.entityId),
+            sizeBucket: sizeBucket(t.fileSizeBytes ?? 0),
+            decision: 'deferred-on-rehydrate',
+          });
+        }
+      }
+    }
+
+    useCanvasStore.getState().applyOversizeScan(scannedByPanel);
+  } catch (err) {
+    debugWarn('[Canvas] Oversize scan failed, unblocking content', err);
+    useCanvasStore.setState({ oversizeScanComplete: true });
+  }
+}

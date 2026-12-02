@@ -1,11 +1,13 @@
-import { isNotebookPackageMetaPath } from '../db/notebook-package';
-import { isSequencePackageFileKind, isSequencePackageMetaPath } from '../db/sequence-package';
+import { isPrimerArtifactPath } from './catalog-file-kind';
+import { isNotebookPackageMetaPath } from './notebook-package';
+import { isForgePackageMetaPath } from './forge-package-path';
+import { isSequencePackageFileKind, isSequencePackageMetaPath } from './sequence-package';
 import {
   pathIsAtOrUnder,
   pathRelativeToBoundary,
   rebasePath,
   stripTrailingSep,
-} from './path-boundary';
+} from '@waypoint/scientific-artifacts/shared/path-boundary';
 
 export interface CatalogRelocationFile {
   id: string;
@@ -34,6 +36,7 @@ function inferCatalogFileKind(filePath: string): string {
   if (lowerName.endsWith('.wpdesign.json')) return 'waypoint-design';
   if (lowerName.endsWith('.wpselection.json')) return 'waypoint-residue-selection';
   if (isNotebookPackageMetaPath(filePath)) return 'waypoint-notebook';
+  if (isForgePackageMetaPath(filePath, 'table.json')) return 'dnaforge-table';
   if (isSequencePackageMetaPath(filePath)) return 'waypoint-sequence';
   const extension = name.includes('.') ? name.split('.').pop()?.toLowerCase() : undefined;
   if (!extension) return 'file';
@@ -86,10 +89,18 @@ export function planCatalogFileRelocation(
         ? rebasePath(root, input.oldPath, input.newPath)
         : root;
   const relativePath = workspaceRoot ? pathRelativeToBoundary(movedPath, workspaceRoot) : null;
+  if (
+    file.file_kind === 'primer-artifact' &&
+    isPrimerArtifactPath(originalPath) &&
+    !isPrimerArtifactPath(movedPath)
+  )
+    throw new Error('Keep the .primer.json extension when renaming a saved primer.');
   const fileKind =
+    file.file_kind === 'primer-artifact' ||
     file.file_kind === 'folder' ||
     file.file_kind === 'waypoint-notebook' ||
     file.file_kind === 'waypoint-design' ||
+    file.file_kind === 'dnaforge-table' ||
     isSequencePackageFileKind(file.file_kind)
       ? file.file_kind
       : inferCatalogFileKind(movedPath);

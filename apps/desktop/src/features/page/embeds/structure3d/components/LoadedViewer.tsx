@@ -4,6 +4,8 @@ import { colorKeysForThemes } from '../molstar/molViewSpecLegend';
 
 import { stripDisplayExtension } from '@/utils/fileTypes';
 import { useStructureAgentPrompt } from '../hooks/useStructureAgentPrompt';
+import { ViewRecipeDropdown } from './ViewRecipeDropdown';
+import { useProteinExtensionView } from '../hooks/useProteinExtensionView';
 import { MolecularPresentationControls } from './MolecularPresentationControls';
 import { commitCurrentMolViewSpecCamera } from '../molstar/molViewSpec';
 import { MolecularViewWorkspace } from './MolecularViewWorkspace';
@@ -27,7 +29,7 @@ import type { SequenceViewerProps } from './SequenceViewer';
 import { StructureViewerFrame } from './StructureViewerFrame';
 import { useNativeChainVisibility } from '../hooks/useNativeChainVisibility';
 import { residueLocationsForChain } from './SequenceTrack';
-import { useStructureLinkRegistry } from '../../../../structure-drawer/public/state/use-structure-link-registry';
+import { useStructureLinkRegistry } from '../../../../structure-drawer/state/use-structure-link-registry';
 import { polymerResidueDisplayProjectionsFromExtractedQueryChains } from '../utils/polymerResidueDisplay';
 import { HoverTooltip } from './HoverTooltip';
 import { ViewerControls } from './ViewerControls';
@@ -422,6 +424,15 @@ export function LoadedViewer({ attrs, onUpdateAttrs, onReset, structureId }: Loa
     ]
   );
   const viewerSourceKey = useMemo(() => structureSourceIdentityKey(attrs), [attrs]);
+  const proteinExtensions = useProteinExtensionView(
+    isLoaded ? plugin : null,
+    JSON.stringify([
+      workspaceRoot,
+      stableStructureId,
+      attrs.structureArtifactRef?.coordinateDigestSha256,
+      viewerSourceKey,
+    ])
+  );
   const previousViewerSourceKeyRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
@@ -786,7 +797,7 @@ export function LoadedViewer({ attrs, onUpdateAttrs, onReset, structureId }: Loa
           <div className="flex gap-2">
             <button
               onClick={handleRetry}
-              className="px-3 py-1.5 text-xs bg-bg-subtle border border-border rounded hover:bg-bg-muted transition-colors"
+              className="px-3 py-1.5 text-xs bg-bg-subtle border border-border rounded wp-interactive transition-colors"
             >
               Try different ID
             </button>
@@ -820,7 +831,7 @@ export function LoadedViewer({ attrs, onUpdateAttrs, onReset, structureId }: Loa
             </div>
             <button
               onClick={handleRetry}
-              className="text-xs text-fg-muted hover:text-fg transition-colors shrink-0"
+              className="text-xs text-fg-muted wp-interactive transition-colors shrink-0"
               title="Change structure"
             >
               Edit
@@ -889,7 +900,8 @@ export function LoadedViewer({ attrs, onUpdateAttrs, onReset, structureId }: Loa
                 structureId={stableStructureId}
                 attrs={presentationAttrs}
                 plugin={plugin}
-                ready={isLoaded}
+                ready={isLoaded && !proteinExtensions.active && !proteinExtensions.pending}
+                extensionActive={Boolean(proteinExtensions.active || proteinExtensions.pending)}
                 onSelect={(index) => {
                   handleClearSelection();
                   updateAttrs({
@@ -938,16 +950,29 @@ export function LoadedViewer({ attrs, onUpdateAttrs, onReset, structureId }: Loa
             }
             primaryControls={
               presentationAttrs.molViewSpec ? (
-                <MolViewSpecColorControls
-                  plugin={isLoaded ? plugin : null}
-                  scene={presentationAttrs.molViewSpec}
-                  index={presentationAttrs.molViewSpecSnapshotIndex ?? 0}
-                  source={attrs}
-                  getLatestAttrs={getLatestAttrs}
-                  updateAttrs={updateAttrs}
-                />
+                <>
+                  {proteinExtensions.available && (
+                    <ViewRecipeDropdown
+                      activeRecipeId="native-scene"
+                      activeRecipeNameFallback="Scene"
+                      recipes={[]}
+                      onSelectRecipe={() => {}}
+                      layout="sidebar"
+                      extensions={proteinExtensions}
+                    />
+                  )}
+                  <MolViewSpecColorControls
+                    plugin={isLoaded ? plugin : null}
+                    scene={presentationAttrs.molViewSpec}
+                    index={presentationAttrs.molViewSpecSnapshotIndex ?? 0}
+                    source={attrs}
+                    getLatestAttrs={getLatestAttrs}
+                    updateAttrs={updateAttrs}
+                  />
+                </>
               ) : (
                 <ViewerControls
+                  proteinExtensions={proteinExtensions.available ? proteinExtensions : undefined}
                   colorMode={colorMode}
                   showWater={showWater}
                   spin={spin}
@@ -986,7 +1011,7 @@ export function LoadedViewer({ attrs, onUpdateAttrs, onReset, structureId }: Loa
       {}
       <div
         className={`h-2 cursor-ns-resize flex items-center justify-center group ${
-          isResizing ? 'bg-accent/20' : 'hover:bg-bg-muted'
+          isResizing ? 'bg-accent/20' : 'wp-interactive'
         }`}
         onMouseDown={handleResizeStart}
       >

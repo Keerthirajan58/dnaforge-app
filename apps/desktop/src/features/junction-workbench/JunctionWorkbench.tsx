@@ -13,11 +13,11 @@ import { OpenExternalIcon } from '../../components/icons';
 import { UI_DISCLOSURE_SUMMARY_CLASS, UI_PROSE_WRAP_CLASS } from '../../components/ui/styles';
 import { Button } from '../../shared/components/Button';
 import { safeFocus } from '../../shared/utils/safeFocus';
-import { useSequenceStore } from '../sequence/public/store';
+import { useSequenceStore } from '../sequence/store';
 import { useDesignStore } from '../design/public/store';
-import { selectPhysicalDesignPrimerPairs } from '../design/public/restriction-digest';
-import { useCanvasStore } from '../canvas/public/store';
-import { useAssemblyColorScheme } from '../design/public/color-scheme-store';
+import { selectPhysicalDesignPrimerPairs } from '../design/restriction-digest';
+import { useCanvasStore } from '../canvas/store';
+import { useAssemblyColorScheme } from '../design/color-scheme-store';
 import type { DesignPrimerPair, SequenceDesign } from '../design/public/types';
 import { LinkedCameraGroup, type JunctionRowMetricsByRowId } from './LinkedCameraGroup';
 import { RegisteredAssemblyViewport, primerTemperaturePayload } from './RegisteredAssemblyViewport';
@@ -72,16 +72,16 @@ import {
 import {
   buildAssemblyOptimizationInput,
   type AssemblyOptimizationInput,
-} from '../assembly/public/assembly-optimization-input';
+} from '../design/assembly-engine/assembly-optimization-input';
 import {
   assemblyProductIdentityOf,
   freshAssemblyDerived,
   tagAssemblyDerived,
   type TaggedAssemblyDerived,
-} from '../assembly/public/assembly-product-freshness';
+} from '../assembly/assembly-product-freshness';
 import { assemblyOptimizeSurface, type AssemblyOptimizeSurface } from './assemblyOptimizeSurface';
-import { AssemblyPcrTmConfigurator } from '../design/public/components/AssemblyPcrTmConfigurator';
-import { AssemblyRecipeStrip } from '../assembly-panel/public/components/AssemblyRecipeStrip';
+import { AssemblyPcrTmConfigurator } from '../design/components/AssemblyPcrTmConfigurator';
+import { AssemblyRecipeStrip } from './components/AssemblyRecipeStrip';
 import {
   goldenGateOverhangLivePreviewForProductRow,
   goldenGateOverhangLivePrimersForRow,
@@ -769,7 +769,7 @@ export function JunctionWorkbench({ design, readOnly = false }: JunctionWorkbenc
             data-testid="assembly-workbench-undo"
             title="Undo last assembly edit"
             onClick={undoLastWorkbenchChange}
-            className="h-6 rounded-[4px] border border-border bg-bg-muted px-2 text-xs leading-5 text-fg hover:bg-bg-emphasis"
+            className="h-6 rounded-[4px] border border-border bg-bg-muted px-2 text-xs leading-5 text-fg wp-interactive"
           >
             Undo
           </button>
@@ -1301,7 +1301,7 @@ function GoldenGateOptimizerPanel({
               }}
               style={{ gridTemplateColumns }}
               className={`grid min-w-0 items-center gap-x-1 border-0 px-1 py-1 text-left text-xs leading-5 outline-none focus:outline-none focus-visible:outline-none focus-visible:ring-0 focus-visible:ring-offset-0 ${
-                selected ? 'bg-bg text-fg' : 'text-fg-muted hover:bg-fg/5 hover:text-fg'
+                selected ? 'bg-bg text-fg' : 'text-fg-muted wp-interactive '
               }`}
               title={summary}
             >
@@ -1945,7 +1945,7 @@ function ProductJunctionHeader({
             aria-label={`Jump ${junction.label} in sequence viewer`}
             title={`Jump ${junction.label} in sequence viewer`}
             onClick={onJumpToSequenceViewer}
-            className="grid h-4 w-4 shrink-0 place-items-center rounded-[3px] text-fg-muted transition-colors hover:bg-bg-muted hover:text-fg focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1 focus-visible:outline-accent"
+            className="grid h-4 w-4 shrink-0 place-items-center rounded-[3px] text-fg-muted transition-colors wp-interactive "
           >
             <OpenExternalIcon size={10} />
           </button>

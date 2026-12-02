@@ -1,8 +1,4 @@
-import {
-  usePresentationOverlay,
-  PresentationScopeContext,
-  usePresentationListener,
-} from '../presentation/PresentationSurface';
+import { INTERACTION_CLASS } from '@waypoint/ui-components';
 import {
   toUserMessage,
   userMessage,
@@ -20,8 +16,8 @@ import {
   useMemo,
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from 'react';
-import type { CatalogRecordPresentationKind } from '../shared/catalog-entity';
 import { useWorkspaceStore, type WorkspaceFolder } from '../stores/workspaceStore';
 import { formatImportProgress } from '../features/workspace-loader/format-import-progress';
 import { confirmDialog } from './confirm-dialog-store';
@@ -29,11 +25,12 @@ import { useToastStore } from '../stores/toast-store';
 import { notifyGitStatusChanged } from '../hooks/useGitStatus';
 import { useFolderGitState } from '../hooks/useFolderGitState';
 import { FileContextMenu } from './FileContextMenu';
+import { ActionMenu, type ActionMenuEntry } from './ActionMenu';
 import { FileTrash } from './FileTrash';
 import {
   FileLifecycleError,
   deleteWorkspaceFile,
-} from '../features/workspace/public/file-lifecycle-commands';
+} from '../features/workspace/file-lifecycle-commands';
 import {
   archiveWorkspaceByPath,
   type WorkspaceLibraryEntry,
@@ -42,7 +39,7 @@ import { removalWouldLeaveNoWorkspace } from '../features/workspace-loader/works
 import { type WorkspaceProject } from '../features/workspace-loader/workspace-projects';
 import { SpinnerIcon } from './icons';
 import { ProjectSwitcherPopover } from './ProjectSwitcherPopover';
-import { isPathInsideBoundary } from '../shared/path-boundary';
+import { isPathInsideBoundary } from '@waypoint/scientific-artifacts/shared/path-boundary';
 import { platform } from '../platform';
 import { isBrowserOnly, isHostedBrowserRuntime } from '../utils/environment';
 import { getTabTypeForFile } from '../utils/fileTypes';
@@ -74,6 +71,9 @@ import { nextAvailableFolderName, createFolderArtifact } from './folder-create';
 import { RootFolder } from './RootFolder';
 import {
   ExplorerAddPicker,
+  ExplorerAddHeader,
+  buildExplorerAddEntries,
+  type ExplorerAddEntriesOptions,
   type ExplorerAssemblyCreateRequest,
   type ExplorerEntityCreateRequest,
   type ExplorerEntityImportRequest,
@@ -89,18 +89,19 @@ import type {
   PendingArtifactKind,
   WorkspaceCreateHandler,
   WorkspaceCreationContext,
+  FilesystemContextMenuState,
+  CatalogContextMenuState,
+  ContextMenuState,
 } from './fileBrowserTypes';
 import {
   dispatchOpenNativeEntityReference,
   dispatchViewOriginalNativeEntitySource,
 } from '../features/page/editor/native-entity-links';
 import { OriginalProviderSourceDialog } from '../features/lims/components/registry/OriginalProviderSourceDialog';
-import type { ExternalProviderSourceRequest } from '../shared/benchling-migration-raw-source';
+import type { ExternalProviderSourceRequest } from '@waypoint/scientific-artifacts/shared/benchling-migration-raw-source';
 import { beginWorkflowAction, observeWorkflowAction } from '../lib/workflow-telemetry';
-import { fileTypeCategory } from '../features/sequence/public/file-open-telemetry';
-import type { ManagedSequenceDocumentRef } from '../shared/managed-sequence-document';
+import { fileTypeCategory } from '../features/sequence/file-open-telemetry';
 import type { FileEntry } from '../hooks/useFileBrowser';
-import type { DocumentPackageKind } from '../shared/document-package';
 import { fileMenuPathActions } from './file-menu-path-actions';
 import { beginSequenceEntryRename } from './sequence-entry-rename';
 import { openFileBrowserFile } from './open-file-browser-file';
@@ -132,7 +133,6 @@ interface FileBrowserProps {
   onTrashProject?: (repoPath: string) => void | Promise<void>;
   onNewNotebook?: WorkspaceCreateHandler;
   onNewAssembly?: WorkspaceCreateHandler;
-  onFolderRemoved?: (path: string) => void;
   onWorkspaceChanged?: (rootPath: string | null) => void | Promise<void>;
   onFindInFolder?: (path: string) => void;
   refreshSignal?: number;
@@ -155,40 +155,10 @@ function defaultArtifactFileName(kind: PendingArtifactKind): string {
   if (kind === 'notebook') return 'Untitled';
   if (kind === 'assembly') return 'Untitled.wpdesign.json';
   if (kind === 'dna-sequence') return 'Untitled DNA sequence';
+  if (kind === 'table') return 'Untitled table';
   if (kind === 'folder') return 'New Folder';
   return 'Untitled.txt';
 }
-
-interface FilesystemContextMenuState {
-  kind: 'filesystem';
-  x: number;
-  y: number;
-  entryId: string;
-  path: string;
-  relativePath: string | null;
-  displayName: string;
-  isDirectory: boolean;
-  isNotebookPackage?: boolean;
-  packageKind?: DocumentPackageKind;
-  sequenceDocument?: ManagedSequenceDocumentRef;
-  isRootFolder: boolean;
-  pinned: boolean;
-}
-
-interface CatalogContextMenuState {
-  kind: 'catalog';
-  x: number;
-  y: number;
-  entryId: string;
-  workspaceId: number;
-  entityId: string;
-  sourceRecordId: string | null;
-  displayName: string;
-  presentationKind: CatalogRecordPresentationKind;
-  workspaceRoot: string;
-}
-
-type ContextMenuState = FilesystemContextMenuState | CatalogContextMenuState;
 
 interface AddPickerLaunch {
   anchorPoint: { x: number; y: number };
@@ -254,8 +224,10 @@ function ContextMenuWithGit({
   onNewAssembly,
   onNewTextFile,
   onNewFolder,
-  onOpenAddPicker,
-  onCloseAddPicker,
+  newMenuEntries,
+  newMenuHeader,
+  newMenuLabel,
+  newMenuDataAttributes,
   onFindInFolder,
   onCollapseOthers,
   onRemoveFromWorkspace,
@@ -277,8 +249,10 @@ function ContextMenuWithGit({
   onNewAssembly?: () => void;
   onNewTextFile?: () => void;
   onNewFolder?: () => void;
-  onOpenAddPicker?: (position: { x: number; y: number }) => void;
-  onCloseAddPicker?: () => void;
+  newMenuEntries?: readonly ActionMenuEntry[];
+  newMenuHeader?: ReactNode;
+  newMenuLabel?: string;
+  newMenuDataAttributes?: Record<`data-${string}`, string | undefined>;
   onFindInFolder?: () => void;
   onCollapseOthers?: () => void;
   onRemoveFromWorkspace?: () => void;
@@ -328,8 +302,10 @@ function ContextMenuWithGit({
       onNewAssembly={onNewAssembly}
       onNewTextFile={onNewTextFile}
       onNewFolder={onNewFolder}
-      onOpenAddPicker={onOpenAddPicker}
-      onCloseAddPicker={onCloseAddPicker}
+      newMenuEntries={newMenuEntries}
+      newMenuHeader={newMenuHeader}
+      newMenuLabel={newMenuLabel}
+      newMenuDataAttributes={newMenuDataAttributes}
       onFindInFolder={contextMenu.isDirectory ? onFindInFolder : undefined}
       onCollapseOthers={onCollapseOthers}
       pinnedRoot={contextMenu.pinned}
@@ -353,59 +329,19 @@ function CatalogContextMenu({
   onOpen: () => void;
   onViewOriginalSource: () => void;
 }) {
-  const presentationOverlay = usePresentationOverlay('keyboard');
-  const presentationEvents = usePresentationListener(presentationOverlay.scope);
-
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const closeOnPointer = (event: MouseEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) onClose();
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    document.addEventListener('mousedown', closeOnPointer);
-    presentationEvents.add(document, 'keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('mousedown', closeOnPointer);
-      presentationEvents.remove(document, 'keydown', closeOnEscape);
-    };
-  }, [onClose, presentationEvents]);
-
-  const run = (action: () => void) => {
-    action();
-    onClose();
-  };
-
   return (
-    <PresentationScopeContext.Provider value={presentationOverlay.scope}>
-      <div
-        ref={presentationOverlay.bindRef(menuRef, '0')}
-        role="menu"
-        data-testid="catalog-entry-context-menu"
-        data-analytics-block
-        className="fixed z-50 min-w-52 rounded-md border border-border bg-bg py-1 shadow-lg"
-        style={{ left: contextMenu.x, top: contextMenu.y }}
-      >
-        <button
-          type="button"
-          role="menuitem"
-          className="flex min-h-7 w-full items-center px-3 py-1 text-left text-sm text-fg hover:bg-bg-muted"
-          onClick={() => run(onOpen)}
-        >
-          Open in Registry
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          className="flex min-h-7 w-full items-center px-3 py-1 text-left text-sm text-fg hover:bg-bg-muted"
-          onClick={() => run(onViewOriginalSource)}
-        >
-          View original source
-        </button>
-      </div>
-    </PresentationScopeContext.Provider>
+    <ActionMenu
+      open
+      label={`Actions for ${contextMenu.displayName}`}
+      anchorPoint={{ x: contextMenu.x, y: contextMenu.y }}
+      onClose={onClose}
+      testId="catalog-entry-context-menu"
+      dataAttributes={{ 'data-analytics-block': 'true' }}
+      entries={[
+        { id: 'open-registry', label: 'Open in Registry', onSelect: onOpen },
+        { id: 'view-source', label: 'View original source', onSelect: onViewOriginalSource },
+      ]}
+    />
   );
 }
 
@@ -431,7 +367,6 @@ export function FileBrowser({
   onTrashProject,
   onNewNotebook,
   onNewAssembly,
-  onFolderRemoved,
   onWorkspaceChanged,
   onFindInFolder,
   refreshSignal,
@@ -664,7 +599,7 @@ export function FileBrowser({
       setContextMenu(null);
       setProjectSwitcher(null);
       setAddPickerLaunch({
-        anchorPoint: { x: rect.left, y: rect.bottom + 48 },
+        anchorPoint: { x: rect.left, y: rect.bottom + 4 },
         destinationLabel: project.name,
         destinationPath: project.repoPath,
       });
@@ -696,9 +631,8 @@ export function FileBrowser({
         );
       return;
     }
-    onFolderRemoved?.(filesystemContextMenu.path);
     removeFolder(filesystemContextMenu.path);
-  }, [filesystemContextMenu, folders, removeFolder, onFolderRemoved]);
+  }, [filesystemContextMenu, folders, removeFolder]);
 
   const archiveProjectPath = useCallback(
     async (repoPath: string, label: string) => {
@@ -754,10 +688,9 @@ export function FileBrowser({
         );
         return;
       }
-      onFolderRemoved?.(repoPath);
       removeFolder(repoPath);
     },
-    [folders, onArchiveProject, onFolderRemoved, removeFolder]
+    [folders, onArchiveProject, removeFolder]
   );
 
   const handleArchiveContextProject = useCallback(async () => {
@@ -894,60 +827,99 @@ export function FileBrowser({
     });
     try {
       const duplicatePath =
-        filesystemContextMenu.packageKind === 'sequence' && isHostedBrowserRuntime()
-          ? await (
-              await import('../hosted/duplicate-sequence-package')
-            ).duplicateHostedSequencePackage(sourcePath)
-          : await withRendererWorkspaceMutation(workspaceRoot, async (mutationToken) => {
-              const sourceName = basename(sourcePath);
-              const parentPath = sourcePath.slice(0, -(sourceName.length + 1));
-              const suffix = ['.primer.json', '.entity.json'].find((extension) =>
-                sourceName.toLowerCase().endsWith(extension)
-              );
-              const lastDot =
-                filesystemContextMenu.packageKind === 'sequence'
-                  ? -1
-                  : suffix
-                    ? sourceName.length - suffix.length
-                    : sourceName.lastIndexOf('.');
-              const hasExtension = lastDot > 0;
-              const stem = hasExtension ? sourceName.slice(0, lastDot) : sourceName;
-              const extension = hasExtension ? sourceName.slice(lastDot) : '';
-
-              for (let copyNumber = 1; copyNumber <= 10_000; copyNumber += 1) {
-                const suffix = copyNumber === 1 ? ' copy' : ` copy ${copyNumber}`;
-                const candidate = `${parentPath}/${stem}${suffix}${extension}`;
+        filesystemContextMenu.packageKind === 'table'
+          ? await (async () => {
+              const opened = await platform().fs.tableDocument({
+                kind: 'open',
+                location: { workspaceRoot, packageRoot: sourcePath },
+              });
+              if (opened.kind !== 'resolved' || opened.table.owner.kind !== 'file')
+                throw new Error('Open the current table before making an independent copy.');
+              const source = await platform().fs.fileDocument({
+                target: { documentId: opened.table.owner.documentId },
+                operation: {
+                  kind: 'inspect',
+                  offset: 0,
+                  limit: 2000,
+                  rowOffset: 0,
+                  rowLimit: 20,
+                  columnOffset: 0,
+                  columnLimit: 20,
+                },
+              });
+              const name = basename(sourcePath);
+              const parent = sourcePath.slice(0, -(name.length + 1));
+              for (let index = 1; index <= 10000; index++) {
+                const candidate = `${parent}/${name} copy${index === 1 ? '' : ` ${index}`}`;
                 if (await platform().fs.exists(candidate)) continue;
-                try {
-                  if (
-                    await copyAcceptedScientificPath({
-                      workspaceRoot,
-                      sourcePath,
-                      destinationPath: candidate,
-                      mutationToken,
-                    })
-                  )
-                    return candidate;
-                  if (filesystemContextMenu.packageKind === 'sequence')
-                    throw new Error(
-                      'Enroll this sequence project in accepted storage before duplicating its package.'
-                    );
-                  const content = await platform().fs.readFile(sourcePath);
-                  await platform().fs.writeWorkspaceBinaryFileAtomic({
-                    workspaceRoot,
-                    path: candidate,
-                    content,
-                    mutationToken,
-                    artifactNoun: 'file',
-                  });
-                  return candidate;
-                } catch (error) {
-                  if (error instanceof Error && /already exists/i.test(error.message)) continue;
-                  throw error;
-                }
+                const copied = await platform().fs.tableDocument({
+                  kind: 'copy',
+                  requestId: crypto.randomUUID(),
+                  source: opened.table.reference,
+                  expectedRevision: source.revision,
+                  destination: { workspaceRoot, packageRoot: candidate },
+                  title: `${name} copy`,
+                });
+                if (copied.kind !== 'created')
+                  throw new Error('The table copy is pending recovery.');
+                return candidate;
               }
-              throw new Error('Could not find an available duplicate file name.');
-            });
+              throw new Error('Could not choose an available table copy name.');
+            })()
+          : filesystemContextMenu.packageKind === 'sequence' && isHostedBrowserRuntime()
+            ? await (
+                await import('../hosted/duplicate-sequence-package')
+              ).duplicateHostedSequencePackage(sourcePath)
+            : await withRendererWorkspaceMutation(workspaceRoot, async (mutationToken) => {
+                const sourceName = basename(sourcePath);
+                const parentPath = sourcePath.slice(0, -(sourceName.length + 1));
+                const suffix = ['.primer.json', '.entity.json'].find((extension) =>
+                  sourceName.toLowerCase().endsWith(extension)
+                );
+                const lastDot =
+                  filesystemContextMenu.packageKind === 'sequence'
+                    ? -1
+                    : suffix
+                      ? sourceName.length - suffix.length
+                      : sourceName.lastIndexOf('.');
+                const hasExtension = lastDot > 0;
+                const stem = hasExtension ? sourceName.slice(0, lastDot) : sourceName;
+                const extension = hasExtension ? sourceName.slice(lastDot) : '';
+
+                for (let copyNumber = 1; copyNumber <= 10_000; copyNumber += 1) {
+                  const suffix = copyNumber === 1 ? ' copy' : ` copy ${copyNumber}`;
+                  const candidate = `${parentPath}/${stem}${suffix}${extension}`;
+                  if (await platform().fs.exists(candidate)) continue;
+                  try {
+                    if (
+                      await copyAcceptedScientificPath({
+                        workspaceRoot,
+                        sourcePath,
+                        destinationPath: candidate,
+                        mutationToken,
+                      })
+                    )
+                      return candidate;
+                    if (filesystemContextMenu.packageKind === 'sequence')
+                      throw new Error(
+                        'Enroll this sequence project in accepted storage before duplicating its package.'
+                      );
+                    const content = await platform().fs.readFile(sourcePath);
+                    await platform().fs.writeWorkspaceBinaryFileAtomic({
+                      workspaceRoot,
+                      path: candidate,
+                      content,
+                      mutationToken,
+                      artifactNoun: 'file',
+                    });
+                    return candidate;
+                  } catch (error) {
+                    if (error instanceof Error && /already exists/i.test(error.message)) continue;
+                    throw error;
+                  }
+                }
+                throw new Error('Could not find an available duplicate file name.');
+              });
 
       try {
         await Promise.resolve(onWorkspaceChanged?.(workspaceRoot));
@@ -984,6 +956,7 @@ export function FileBrowser({
         action: 'move',
         fileTypeCategory: fileTypeCategory(source),
       });
+      let fileChangeCommitted = false;
       try {
         const sourceRoot = findWorkspaceRootForPath(folders, source);
         const base = source.replace(/\/+$/, '').split('/').pop() ?? source;
@@ -995,6 +968,7 @@ export function FileBrowser({
             newPath,
             mutationToken,
           });
+          fileChangeCommitted = true;
           await recordWorkspaceArtifactFileRenameInProjectMemory({
             oldPath: source,
             newPath: relocated.newPath,
@@ -1004,26 +978,39 @@ export function FileBrowser({
           return relocated.newPath;
         });
         const destRoot = findWorkspaceRootForPath(folders, destPath);
-        for (const root of new Set([sourceRoot, destRoot].filter(Boolean) as string[])) {
-          notifyGitStatusChanged(root);
-          void Promise.resolve(onWorkspaceChanged?.(root));
+        const refreshes = await Promise.allSettled(
+          [...new Set([sourceRoot, destRoot].filter(Boolean) as string[])].map(async (root) => {
+            notifyGitStatusChanged(root);
+            await onWorkspaceChanged?.(root);
+          })
+        );
+        for (const refresh of refreshes) {
+          if (refresh.status === 'rejected') throw refresh.reason;
         }
         setRefreshTrigger((prev) => prev + 1);
         telemetry.complete({ status: 'updated' });
       } catch (err) {
         telemetry.fail('move_failed');
         const raw = err instanceof Error ? err.message : '';
-        useToastStore.getState().addToast(
-          raw.replace(/^MOVE_[A-Z_]+:\s*/, '')
-            ? toUserMessage(raw.replace(/^MOVE_[A-Z_]+:\s*/, ''), 'operation.failed')
-            : userMessageWithValues('notice.couldn-t-move-value', {
-                value0: userMessageValue(source.split('/').pop() ?? source),
-              }),
-          {
-            definition: 'file-browser-move-item-into-dir',
-            variant: raw.startsWith('MOVE_NOOP') ? 'info' : 'error',
-          }
-        );
+        if (fileChangeCommitted) {
+          useToastStore
+            .getState()
+            .addToast(userMessage('notice.file-change-saved-project-update-incomplete'), {
+              definition: 'workspace-refresh-warning',
+            });
+        } else {
+          useToastStore.getState().addToast(
+            raw.replace(/^MOVE_[A-Z_]+:\s*/, '')
+              ? toUserMessage(raw.replace(/^MOVE_[A-Z_]+:\s*/, ''), 'operation.failed')
+              : userMessageWithValues('notice.couldn-t-move-value', {
+                  value0: userMessageValue(source.split('/').pop() ?? source),
+                }),
+            {
+              definition: 'file-browser-move-item-into-dir',
+              variant: raw.startsWith('MOVE_NOOP') ? 'info' : 'error',
+            }
+          );
+        }
         console.error('[FileBrowser] Failed to move:', err);
       }
     },
@@ -1155,6 +1142,8 @@ export function FileBrowser({
           fileName = index === 1 ? defaultName : `Untitled DNA sequence ${index}`;
         } else if (kind === 'text-file') {
           fileName = index === 1 ? defaultName : `Untitled ${index}.txt`;
+        } else if (kind === 'table') {
+          fileName = index === 1 ? defaultName : `Untitled table ${index}`;
         } else {
           fileName = index === 1 ? defaultName : `New Folder ${index}`;
         }
@@ -1309,6 +1298,21 @@ export function FileBrowser({
             })
           );
           createdPath = created?.filePath ?? null;
+        } else if (pending.kind === 'table') {
+          if (!pending.workspaceRoot)
+            throw new Error('Choose a registered project for this table.');
+          const created = await platform().fs.tableDocument({
+            kind: 'create',
+            requestId: pending.id,
+            destination: { workspaceRoot: pending.workspaceRoot, packageRoot: finalPath },
+            title: finalFileName,
+            rows: 3,
+            columns: 3,
+          });
+          if (created.kind !== 'created' || created.table.owner.kind !== 'file')
+            throw new Error('The native table creation is still pending recovery.');
+          createdPath = finalPath;
+          onFileSelect(created.table.owner.path, 'table');
         } else if (pending.kind === 'text-file') {
           await platform().fs.writeTextFile(finalPath, '');
           await registerWorkspaceFile({
@@ -1353,10 +1357,11 @@ export function FileBrowser({
       if (pending.workspaceRoot) {
         notifyGitStatusChanged(pending.workspaceRoot);
         if (
-          pending.kind !== 'text-file' ||
-          !textFileRegistered ||
-          getTabTypeForFile(finalPath) !== 'text' ||
-          isManagedCatalogHeadCandidate(finalPath)
+          pending.kind !== 'table' &&
+          (pending.kind !== 'text-file' ||
+            !textFileRegistered ||
+            getTabTypeForFile(finalPath) !== 'text' ||
+            isManagedCatalogHeadCandidate(finalPath))
         )
           void Promise.resolve(onWorkspaceChanged?.(pending.workspaceRoot));
       }
@@ -1367,6 +1372,7 @@ export function FileBrowser({
       onCreateEntity,
       onNewAssembly,
       onNewNotebook,
+      onFileSelect,
       onWorkspaceChanged,
       pendingArtifacts,
       projectAllowsWritesForPath,
@@ -1406,6 +1412,7 @@ export function FileBrowser({
         action: 'rename',
         fileTypeCategory: fileTypeCategory(oldPath),
       });
+      let fileChangeCommitted = false;
       try {
         const parentDir = oldPath.substring(0, oldPath.lastIndexOf('/'));
         const newPath = `${parentDir}/${newName}`;
@@ -1419,6 +1426,7 @@ export function FileBrowser({
             .getState()
             .renamePageArtifact(binding.entity_id, newName);
           if (!renamed) throw new UserMessageError('document.saveFailed');
+          fileChangeCommitted = true;
         } else {
           await withRendererWorkspaceMutation(workspaceRoot, async (mutationToken) => {
             const relocated = await relocateRegistryFile({
@@ -1427,6 +1435,7 @@ export function FileBrowser({
               newPath,
               mutationToken,
             });
+            fileChangeCommitted = true;
             await recordWorkspaceArtifactFileRenameInProjectMemory({
               oldPath,
               newPath: relocated.newPath,
@@ -1437,12 +1446,19 @@ export function FileBrowser({
         }
         if (workspaceRoot) {
           notifyGitStatusChanged(workspaceRoot);
-          void Promise.resolve(onWorkspaceChanged?.(workspaceRoot));
+          await onWorkspaceChanged?.(workspaceRoot);
         }
         setRefreshTrigger((prev) => prev + 1);
         telemetry.complete({ status: 'updated' });
       } catch (err) {
         telemetry.fail('rename_failed');
+        if (fileChangeCommitted) {
+          useToastStore
+            .getState()
+            .addToast(userMessage('notice.file-change-saved-project-update-incomplete'), {
+              definition: 'workspace-refresh-warning',
+            });
+        }
         console.error('[FileBrowser] Failed to rename:', err);
       }
     },
@@ -1490,22 +1506,6 @@ export function FileBrowser({
     void beginPendingArtifact('folder', getCreationContext(filesystemContextMenu, folders));
   }, [beginPendingArtifact, filesystemContextMenu, folders]);
 
-  const handleOpenAddPickerFromContext = useCallback(
-    (anchorPoint: { x: number; y: number }) => {
-      if (!filesystemContextMenu) return;
-      const creationContext = getCreationContext(filesystemContextMenu, folders);
-      const destinationPath = creationContext.parentPath ?? filesystemContextMenu.path;
-      setAddPickerLaunch({
-        anchorPoint,
-        destinationLabel: filesystemContextMenu.isDirectory
-          ? filesystemContextMenu.displayName
-          : basename(destinationPath),
-        destinationPath,
-      });
-    },
-    [filesystemContextMenu, folders]
-  );
-
   const handleCreateEntityFromPicker = useCallback(
     (request: ExplorerEntityCreateRequest) => {
       if (request.destinationPath && !projectAllowsWritesForPath(request.destinationPath)) {
@@ -1516,10 +1516,14 @@ export function FileBrowser({
           });
         return;
       }
-      if (request.entityType === 'notebook' || request.entityType === 'assembly') {
+      if (
+        request.entityType === 'notebook' ||
+        request.entityType === 'assembly' ||
+        request.entityType === 'table'
+      ) {
         const destinationPath = request.destinationPath;
         if (!destinationPath) {
-          if (onCreateEntity) {
+          if (onCreateEntity && request.entityType !== 'table') {
             void onCreateEntity(request);
             return;
           }
@@ -1752,6 +1756,36 @@ export function FileBrowser({
     setSelectionAnchorEntryId(entryId);
   }, [revealRequestId, revealTargetPaths]);
 
+  const explorerActions: ExplorerAddEntriesOptions = {
+    launchSource: 'context-menu',
+    hasWorkspace: folders.some((folder) => !folder.pinned),
+    onCreateEntity:
+      onCreateEntity || onNewNotebook || onNewAssembly || !isBrowserOnly()
+        ? handleCreateEntityFromPicker
+        : undefined,
+    canCreateEntity: (entityType) => {
+      if (entityType === 'table') return !isBrowserOnly();
+      if (entityType === 'notebook') return Boolean(onNewNotebook || onCreateEntity);
+      if (entityType === 'assembly') return Boolean(onNewAssembly || onCreateEntity);
+      return Boolean(onCreateEntity);
+    },
+    onCreateAssembly,
+    onImportEntity,
+    onImportProject: onImportProject ?? onAddFolder,
+    onImportProjectWithAgent,
+    onMigrateFromBenchling,
+  };
+  const contextMenuCreation = filesystemContextMenu
+    ? getCreationContext(filesystemContextMenu, folders)
+    : null;
+  const contextMenuDestinationPath =
+    contextMenuCreation?.parentPath ?? filesystemContextMenu?.path ?? null;
+  const contextMenuDestinationLabel = filesystemContextMenu?.isDirectory
+    ? filesystemContextMenu.displayName
+    : contextMenuDestinationPath
+      ? basename(contextMenuDestinationPath)
+      : undefined;
+
   return (
     <div
       data-analytics-block
@@ -1781,34 +1815,18 @@ export function FileBrowser({
               aria-haspopup="dialog"
               aria-expanded={projectSwitcher !== null}
               onClick={handleProjectSwitcherClick}
-              className={`${projectSwitcher ? 'invisible ' : ''}inline-flex h-7 items-center rounded px-2 text-xs font-medium text-fg-muted hover:bg-bg-muted hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent`}
+              className={`${INTERACTION_CLASS} ${projectSwitcher ? 'invisible ' : ''}inline-flex h-7 items-center rounded px-2 text-xs font-medium text-fg-muted`}
             >
               Manage projects
             </button>
             <ExplorerAddPicker
+              {...explorerActions}
               open={addPickerLaunch !== null}
               anchorPoint={addPickerLaunch?.anchorPoint}
-              launchSource="context-menu"
               destinationLabel={addPickerLaunch?.destinationLabel}
               destinationPath={addPickerLaunch?.destinationPath}
-              hasWorkspace={folders.some((folder) => !folder.pinned)}
               onRequestClose={() => setAddPickerLaunch(null)}
               onCommitAction={() => setContextMenu(null)}
-              onCreateEntity={
-                onCreateEntity || onNewNotebook || onNewAssembly
-                  ? handleCreateEntityFromPicker
-                  : undefined
-              }
-              canCreateEntity={(entityType) => {
-                if (entityType === 'notebook') return Boolean(onNewNotebook || onCreateEntity);
-                if (entityType === 'assembly') return Boolean(onNewAssembly || onCreateEntity);
-                return Boolean(onCreateEntity);
-              }}
-              onCreateAssembly={onCreateAssembly}
-              onImportEntity={onImportEntity}
-              onImportProject={onImportProject ?? onAddFolder}
-              onImportProjectWithAgent={onImportProjectWithAgent}
-              onMigrateFromBenchling={onMigrateFromBenchling}
             />
           </div>
         </div>
@@ -1842,7 +1860,7 @@ export function FileBrowser({
             <p className="text-sm text-fg-subtle mb-3">No projects</p>
             <button
               onClick={onAddFolder}
-              className="inline-flex items-center gap-2 px-4 py-2 border border-border text-sm text-fg rounded-lg hover:bg-bg-muted transition-colors"
+              className={`${INTERACTION_CLASS} inline-flex items-center gap-2 px-4 py-2 border border-border text-sm text-fg rounded-lg transition-colors`}
               data-testid={
                 isHostedBrowserRuntime() ? 'hosted-new-project' : 'file-browser-open-folder'
               }
@@ -1988,8 +2006,25 @@ export function FileBrowser({
           onNewAssembly={contextAllowsWrites && onNewAssembly ? handleNewAssembly : undefined}
           onNewTextFile={contextAllowsWrites ? handleNewTextFile : undefined}
           onNewFolder={contextAllowsWrites ? handleNewFolder : undefined}
-          onOpenAddPicker={contextAllowsWrites ? handleOpenAddPickerFromContext : undefined}
-          onCloseAddPicker={() => setAddPickerLaunch(null)}
+          newMenuEntries={
+            contextAllowsWrites
+              ? buildExplorerAddEntries({
+                  ...explorerActions,
+                  destinationPath: contextMenuDestinationPath,
+                })
+              : undefined
+          }
+          newMenuHeader={
+            <ExplorerAddHeader
+              launchSource="context-menu"
+              destinationLabel={contextMenuDestinationLabel}
+            />
+          }
+          newMenuLabel={`Add to folder ${contextMenuDestinationLabel ?? 'project'}/`}
+          newMenuDataAttributes={{
+            'data-launch-source': 'context-menu',
+            'data-destination-path': contextMenuDestinationPath ?? '',
+          }}
           onFindInFolder={
             onFindInFolder && filesystemContextMenu.isDirectory ? handleFindInFolder : undefined
           }

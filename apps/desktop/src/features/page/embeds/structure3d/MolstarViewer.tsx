@@ -17,8 +17,10 @@ import {
   getViewerCacheKey,
   clearViewerCache,
   recordCacheInsert,
-  recordPendingCreationAdd,
   recordPendingCreationDelete,
+  beginPendingCreation,
+  waitForViewerCacheSettlement,
+  type ViewerCacheLoadResolution,
   deleteCachedViewer,
   registerActiveWrapper,
   unregisterActiveWrapper,
@@ -269,6 +271,11 @@ function notifyPluginReady(
     registerActiveWrapper(structureKey, wrapper, plugin, viewerCacheKey);
   }
   onPluginReady?.(plugin);
+}
+
+function hasPreviousPaneError(cached: CachedViewer | undefined, structureKey: string): boolean {
+  const requested = cached?.rendererHostActivation?.requestedStructureKey;
+  return !!cached?.error && !cached.isLoading && !!requested && requested !== structureKey;
 }
 
 function isMolstarE2eStubEnabled(): boolean {
@@ -536,6 +543,12 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
   );
 
   const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const loadGenerationRef = useRef(0);
   const heightRef = useRef(height);
   heightRef.current = height;
@@ -659,8 +672,6 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
     [rendererHostId, structureKey]
   );
 
-  const loadingPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
   const e2eStubEnabled = isMolstarE2eStubEnabled();
   const e2eStubByteFetchEnabled = isMolstarE2eStubByteFetchEnabled();
   const [e2eStubLoadStatus, setE2eStubLoadStatus] = useState<'idle' | 'loading' | 'loaded'>('idle');
@@ -718,15 +729,26 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
   ]);
 
   useEffect(() => {
-    mountedRef.current = true;
-
     if (e2eStubEnabled) return;
     if (!wrapperRef.current || !structureKey || !viewerCacheKey) return;
-    const existingCached = viewerCache.get(viewerCacheKey);
+    let existingCached = viewerCache.get(viewerCacheKey);
+    if (rendererHostId && existingCached && hasPreviousPaneError(existingCached, structureKey)) {
+      if (existingCached.plugin && existingCached.rendererHostActivation) {
+        existingCached.error = null;
+        existingCached.loadedStructureKey = null;
+        existingCached.rendererHostActivation.loadedStructureKey = null;
+      } else {
+        deleteCachedViewer(viewerCacheKey, 'pane-request-changed-after-error');
+        recordPendingCreationDelete(viewerCacheKey, 'pane-request-changed-after-error');
+        existingCached = undefined;
+      }
+    }
     const isJoiningExistingWork = !!existingCached || pendingCreations.has(viewerCacheKey);
     if (!scrollIdle && !isJoiningExistingWork) return;
     const loadGeneration = ++loadGenerationRef.current;
-    const isCurrentLoad = () => mountedRef.current && loadGenerationRef.current === loadGeneration;
+    let effectActive = true;
+    const isCurrentLoad = () =>
+      mountedRef.current && effectActive && loadGenerationRef.current === loadGeneration;
     const wrapper = wrapperRef.current;
     const renderPlanAbortController = new AbortController();
 
@@ -964,6 +986,35 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
       if (isPreviewRender) schedulePreviewPosterCapture(viewerCacheKey, currentCached);
     };
 
+    const handleJoinedResolution = (resolution: ViewerCacheLoadResolution) => {
+      if (!isCurrentLoad()) return;
+      if (resolution.status === 'ready') {
+        if (wrapperRef.current) {
+          attachViewerContainer(wrapperRef.current, resolution.cached.container, {
+            keepExistingUntilReveal: keepVisibleViewerUntilReveal,
+          });
+        }
+        if (rendererHostId && resolution.cached.rendererHostActivation) {
+          requestRendererHostStructure(resolution.cached.rendererHostActivation, structureKey);
+        }
+        void revealCachedViewer(resolution.cached);
+        return;
+      }
+      if (resolution.status === 'error') {
+        handleCachedError(resolution.error);
+        return;
+      }
+      if (resolution.status === 'failed') {
+        setViewerReady(false);
+        notifyViewerError('pending-creation-failed', resolution.error);
+        return;
+      }
+      if (resolution.reason !== 'aborted') {
+        setViewerReady(false);
+        bumpCacheErrorRevision((value) => value + 1);
+      }
+    };
+
     const cached = viewerCache.get(viewerCacheKey);
 
     if (cached) {
@@ -986,32 +1037,23 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
       } else if (!cached.isLoading && !cached.error && isCurrentLoad()) {
         void revealCachedViewer(cached);
       } else if (cached.isLoading) {
-        if (loadingPollIntervalRef.current) {
-          clearInterval(loadingPollIntervalRef.current);
-        }
-        loadingPollIntervalRef.current = setInterval(() => {
-          const currentCached = viewerCache.get(viewerCacheKey);
-          if (!currentCached) {
-            clearInterval(loadingPollIntervalRef.current!);
-            loadingPollIntervalRef.current = null;
-            return;
-          }
-          if (!currentCached.isLoading) {
-            clearInterval(loadingPollIntervalRef.current!);
-            loadingPollIntervalRef.current = null;
-            if (currentCached.error) {
-              handleCachedError(currentCached.error);
-            } else if (isCurrentLoad()) {
-              void revealCachedViewer(currentCached);
-            }
-          }
-        }, 100);
+        void waitForViewerCacheSettlement(viewerCacheKey, {
+          signal: renderPlanAbortController.signal,
+        }).then(handleJoinedResolution);
       }
       startCacheCleanup();
     } else if (!pendingCreations.has(viewerCacheKey)) {
-      recordPendingCreationAdd(viewerCacheKey, 'main-effect-create-viewer');
+      const creation = beginPendingCreation(viewerCacheKey, 'main-effect-create-viewer');
       wasRestoredFromCacheRef.current = false;
       if (!keepVisibleViewerUntilReveal) clearViewerWrapper(wrapper);
+
+      void creation.promise.then((resolution) => {
+        if (!isCurrentLoad()) return;
+        if (resolution.status === 'evicted' && resolution.reason !== 'aborted') {
+          setViewerReady(false);
+          bumpCacheErrorRevision((value) => value + 1);
+        }
+      });
 
       createViewerContainer({
         structureKey,
@@ -1026,33 +1068,42 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
         height: heightRef.current,
         onComplete: () => {
           recordPendingCreationDelete(viewerCacheKey, 'createViewerContainer:onComplete');
+          const settled = viewerCache.get(viewerCacheKey);
+          if (settled && !settled.isLoading) {
+            creation.settle(
+              settled.error
+                ? { status: 'error', cached: settled, error: settled.error }
+                : { status: 'ready', cached: settled }
+            );
+          } else {
+            creation.settle({ status: 'evicted', reason: 'complete-missing' });
+          }
           if (isCurrentLoad()) {
-            const cached = viewerCache.get(viewerCacheKey);
-            if (cached?.plugin && !cached.isLoading && !cached.error) {
+            if (settled?.plugin && !settled.isLoading && !settled.error) {
               if (wrapperRef.current) {
                 const preserveHandoffPoster =
                   !isPreviewRender && hasHandoffPoster(wrapperRef.current);
-                revealViewerContainer(wrapperRef.current, cached.container, {
+                revealViewerContainer(wrapperRef.current, settled.container, {
                   preserveHandoffPoster,
                 });
                 if (preserveHandoffPoster) {
-                  releaseHandoffPosterAfterLoadedPaint(wrapperRef.current, cached.container);
+                  releaseHandoffPosterAfterLoadedPaint(wrapperRef.current, settled.container);
                 }
               }
               setViewerError(null);
               setViewerReady(true);
-              setPluginSpin(cached.plugin, spinRef.current);
+              setPluginSpin(settled.plugin, spinRef.current);
               notifyPluginReady(
                 structureKey,
                 viewerCacheKey,
                 wrapperRef.current,
-                cached.plugin,
+                settled.plugin,
                 onPluginReadyRef.current
               );
-              scheduleMolstarFrameKicks(cached.plugin, {
-                isCurrent: () => viewerCache.get(viewerCacheKey) === cached,
+              scheduleMolstarFrameKicks(settled.plugin, {
+                isCurrent: () => viewerCache.get(viewerCacheKey) === settled,
               });
-              if (isPreviewRender) schedulePreviewPosterCapture(viewerCacheKey, cached);
+              if (isPreviewRender) schedulePreviewPosterCapture(viewerCacheKey, settled);
             }
           }
         },
@@ -1138,65 +1189,42 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
         onSlowLoad: () => {
           if (isCurrentLoad()) onSlowLoadRef.current?.();
         },
-      }).then((newCached) => {
-        newCached.logicalViewInstanceId ??= effectiveViewerInstanceId;
-        recordCacheInsert(viewerCacheKey, newCached);
-        if (isCurrentLoad() && wrapperRef.current) {
-          attachViewerContainer(wrapperRef.current, newCached.container, {
-            keepExistingUntilReveal: keepVisibleViewerUntilReveal,
-          });
-        }
-        startCacheCleanup();
-      });
-    } else {
-      if (loadingPollIntervalRef.current) {
-        clearInterval(loadingPollIntervalRef.current);
-      }
-      loadingPollIntervalRef.current = setInterval(() => {
-        const currentCached = viewerCache.get(viewerCacheKey);
-        if (!currentCached) {
-          if (!pendingCreations.has(viewerCacheKey)) {
-            clearInterval(loadingPollIntervalRef.current!);
-            loadingPollIntervalRef.current = null;
+      })
+        .then((newCached) => {
+          newCached.logicalViewInstanceId ??= effectiveViewerInstanceId;
+          recordCacheInsert(viewerCacheKey, newCached);
+          if (isCurrentLoad() && wrapperRef.current) {
+            attachViewerContainer(wrapperRef.current, newCached.container, {
+              keepExistingUntilReveal: keepVisibleViewerUntilReveal,
+            });
           }
-          return;
-        }
-        if (currentCached.isLoading) {
+          startCacheCleanup();
+        })
+        .catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          creation.fail(message, 'createViewerContainer:rejected');
+          if (isCurrentLoad()) {
+            setViewerReady(false);
+            notifyViewerError('create-viewer-rejected', message);
+          }
+        });
+    } else {
+      void waitForViewerCacheSettlement(viewerCacheKey, {
+        signal: renderPlanAbortController.signal,
+        onInserted: (currentCached) => {
           if (isCurrentLoad()) {
             attachLoadingViewerContainer(wrapperRef.current, currentCached, {
               keepExistingUntilReveal: keepVisibleViewerUntilReveal,
             });
           }
-          return;
-        }
-        if (!currentCached.isLoading) {
-          clearInterval(loadingPollIntervalRef.current!);
-          loadingPollIntervalRef.current = null;
-          if (currentCached.error) {
-            handleCachedError(currentCached.error);
-          } else if (isCurrentLoad()) {
-            if (wrapperRef.current) {
-              attachViewerContainer(wrapperRef.current, currentCached.container, {
-                keepExistingUntilReveal: keepVisibleViewerUntilReveal,
-              });
-            }
-            if (rendererHostId && currentCached.rendererHostActivation) {
-              requestRendererHostStructure(currentCached.rendererHostActivation, structureKey);
-            }
-            void revealCachedViewer(currentCached);
-          }
-        }
-      }, 100);
+        },
+      }).then(handleJoinedResolution);
     }
 
     return () => {
+      effectActive = false;
       renderPlanAbortController.abort();
       unregisterActiveWrapper(structureKey, wrapper, viewerCacheKey);
-      mountedRef.current = false;
-      if (loadingPollIntervalRef.current) {
-        clearInterval(loadingPollIntervalRef.current);
-        loadingPollIntervalRef.current = null;
-      }
     };
   }, [
     structureKey,
@@ -1727,12 +1755,19 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
   }, [viewerCacheKey, viewerReady, cameraPersistenceOwner]);
 
   const cached = viewerCache.get(viewerCacheKey);
-  const error = formatMolstarViewerDisplayError(cached?.error) ?? viewerError;
+  const cacheError =
+    rendererHostId && hasPreviousPaneError(cached, structureKey) ? null : cached?.error;
+  const error = formatMolstarViewerDisplayError(cacheError) ?? viewerError;
 
   useEffect(() => {
     if (e2eStubEnabled || !viewerCacheKey) return;
     const cachedViewer = viewerCache.get(viewerCacheKey);
-    if (!cachedViewer?.error || cachedViewer.isLoading) return;
+    if (
+      !cachedViewer?.error ||
+      cachedViewer.isLoading ||
+      (rendererHostId && hasPreviousPaneError(cachedViewer, structureKey))
+    )
+      return;
     const cachedError = cachedViewer.error;
     if (!rendererHostId) {
       detachCachedViewerContainer(cachedViewer, wrapperRef.current);
@@ -1746,7 +1781,7 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
     } else {
       notifyViewerError('cached-error-effect', cachedError);
     }
-  }, [e2eStubEnabled, notifyViewerError, rendererHostId, viewerCacheKey]);
+  }, [e2eStubEnabled, notifyViewerError, rendererHostId, structureKey, viewerCacheKey]);
 
   useEffect(() => {
     if (!viewerCacheKey || !structureKey) return;
@@ -1806,7 +1841,7 @@ const MolstarViewerComponent: React.FC<MolstarViewerProps> = ({
         <button
           type="button"
           aria-label="Retry 3D structure"
-          className="rounded border border-error/40 bg-bg px-3 py-1.5 text-xs font-medium text-fg hover:bg-bg-subtle"
+          className="rounded border border-error/40 bg-bg px-3 py-1.5 text-xs font-medium text-fg wp-interactive"
           onClick={() => {
             const cachedViewer = viewerCache.get(viewerCacheKey);
             if (rendererHostId && cachedViewer?.plugin) {

@@ -7,7 +7,7 @@ import {
 import { jsonObjectSchema, jsonValueSchema } from '../../../shared/json-value';
 import { molecularScientificReviewScreenshotSchema } from '../../../shared/molecular-scientific-review';
 import { z } from 'zod';
-import { molecularConnectionQuerySchema } from '../../page/public/embeds/structure3d/molstar/molecularConnectionReadback';
+import { molecularConnectionQuerySchema } from '../../page/embeds/structure3d/molstar/molecularConnectionReadback';
 import {
   molecularRenderProfileSchema,
   molecularRenderProfileSelectionSchema,
@@ -17,16 +17,22 @@ import {
   molecularDatasetSchema,
   molecularDataMappingSchema,
   molecularDataLayerSchema,
-} from '../../page/public/embeds/structure3d/molecularData';
-import { residueMeasurementSchema } from '../../page/public/embeds/structure3d/residueMeasurement';
+} from '../../page/embeds/structure3d/utils/molecularData';
+import { residueMeasurementSchema } from '../../page/embeds/structure3d/utils/residueMeasurement';
 import {
   molecularAlleleSchema,
   molecularComparisonSchema,
   molecularViewEvidenceSchema,
-} from '../../page/public/embeds/structure3d/molecularView';
-import { molSetColorSchema, molSetRepresentationSchema } from './contracts';
+} from '../../page/embeds/structure3d/utils/molecularView';
+import {
+  molSetColorSchema,
+  molSetRepresentationSchema,
+  structureOpenOutputFields,
+  structureViewerStatusSchema,
+} from './contracts';
 import { molecularDocumentReferenceSchema } from '../../../shared/molecular-document-reference';
 import { molecularDataLoadSchema } from '../../../shared/molecular-data-ipc';
+import { molecularChainPageOutputSchema } from '../../../shared/molecular-tool-readback';
 import {
   molecularDocumentBindingOutputFields,
   molecularDocumentParametersOutputSchema,
@@ -73,6 +79,7 @@ const selectedResidue = z.object({
   compId: z.string(),
   selectedAtomCount: count,
   totalResidueAtomCount: count,
+  instanceId: z.string().optional(),
   ...chainScope,
 });
 const chainSummary = z.object({
@@ -100,8 +107,12 @@ const coloration = z.discriminatedUnion('kind', [
 const ligand = z.object({
   name: z.string(),
   chainId: z.string(),
+  structureRef: z.string().optional(),
+  sourceLabel: z.string().optional(),
+  isPrimarySource: z.boolean().optional(),
   position: z.number().int(),
   atomCount: count,
+  instanceId: z.string().optional(),
   coloration: coloration.optional(),
   ...chainScope,
 });
@@ -399,6 +410,8 @@ const residueTarget = z.object({
     .optional(),
 });
 export const registeredStructureOutputSchema = z.object({
+  tabId: z.string().optional(),
+  viewHandle: z.string().optional(),
   documentOwner: molecularDocumentBindingOutputFields.documentOwner.optional(),
   documentReference: molecularDocumentReferenceSchema.optional(),
   documentUnavailable: z.string().optional(),
@@ -409,15 +422,30 @@ export const registeredStructureOutputSchema = z.object({
       alignment: molecularComparisonSchema.shape.alignment,
       allele: molecularAlleleSchema,
     })
-    .nullable(),
-  registrationId: z.string(),
-  structureId: z.string(),
+    .nullable()
+    .optional(),
+  registrationId: z.string().optional(),
+  structureId: z.string().optional(),
   structureViewId: z.string(),
-  bindingId: z.string().nullable(),
-  viewerId: z.string(),
+  bindingId: z.string().nullable().optional(),
+  viewerId: z.string().optional(),
   label: z.string(),
-  source: z.enum(['pdb', 'alphafold', 'url', 'file']).nullable(),
-  sourceId: z.string().nullable(),
+  source: z.enum(['pdb', 'alphafold', 'url', 'file']).nullable().optional(),
+  inactiveReason: z.string().optional(),
+  reactivation: z
+    .object({ tool: z.literal('mol_activate_view'), structureViewId: z.string() })
+    .optional(),
+  savedViewReferenceId: z.string().nullable().optional(),
+  retainedProtein: z
+    .object({
+      proteinSequenceSha256: z.string(),
+      proteinLength: count,
+      candidateId: z.string().nullable().optional(),
+      measurements: z.array(residueMeasurementSchema),
+      activeMeasurementId: z.string().optional(),
+    })
+    .optional(),
+  sourceId: z.string().nullable().optional(),
   coordinateArtifact: z
     .object({
       entityId: z.string(),
@@ -425,22 +453,25 @@ export const registeredStructureOutputSchema = z.object({
       coordinateDigestSha256: z.string(),
       format: z.enum(['pdb', 'mmcif', 'binary-cif']),
     })
-    .nullable(),
+    .nullable()
+    .optional(),
   proteinMapping: z
     .object({
       proteinSequenceSha256: z.string(),
       proteinLength: count,
       label: z.string(),
-      residueTargets: z.array(residueTarget),
-      measurements: z.array(residueMeasurementSchema),
+      residueTargets: z.array(residueTarget).optional(),
+      measurements: z.array(residueMeasurementSchema).optional(),
       activeMeasurementId: z.string().optional(),
     })
-    .nullable(),
-  sceneFormat: z.enum(['molviewspec', 'recipe']),
-  representation: z.string(),
-  colorMode: z.string(),
-  sideChains,
-  selectedResidues: z.array(residueLocationOutputSchema),
+    .nullable()
+    .optional(),
+  sceneFormat: z.enum(['molviewspec', 'recipe']).optional(),
+  representation: z.string().optional(),
+  colorMode: z.string().optional(),
+  sideChains: sideChains.optional(),
+  selectedResidues: z.array(residueLocationOutputSchema).optional(),
+  selectionCount: count.nullable().optional(),
   currentSelection: z.object({
     selection: z.null(),
     lastMcpSelectionExpression: z.string().nullable(),
@@ -448,11 +479,14 @@ export const registeredStructureOutputSchema = z.object({
     molstarSelectedResidues: z.array(selectedResidue),
     molstarElementCount: count.nullable(),
     molstarStatsLabel: z.string().nullable(),
-  }),
-  viewerStatus: z.enum(['active', 'inactive', 'loading', 'error']),
-  chains: z.array(chainSummary),
-  ligands: z.array(ligand),
-  camera: cameraSnapshotOutputSchema.nullable(),
+  }).optional(),
+  viewerStatus: structureViewerStatusSchema,
+  chainCount: count.optional(),
+  chainPage: molecularChainPageOutputSchema.optional(),
+  chains: z.array(chainSummary).optional(),
+  ligandCount: count.optional(),
+  ligands: z.array(ligand).optional(),
+  camera: cameraSnapshotOutputSchema.nullable().optional(),
   molecularConnections: z.array(molecularConnectionOutputSchema).nullable().optional(),
   molecularConnectionSummary: molecularConnectionSummaryOutputSchema.nullable().optional(),
   native: nativeSceneOutputSchema
@@ -467,7 +501,7 @@ export const molListStructuresOutputSchema = z.object({
   structures: z.array(registeredStructureOutputSchema),
 });
 export const molGetStateOutputSchema = molListStructuresOutputSchema;
-export const molGetSceneOutputSchema = z.object({
+const fullSceneOutputSchema = z.object({
   ok: z.literal(true),
   structureViewId: z.string(),
   ...molecularDocumentBindingOutputFields,
@@ -477,16 +511,54 @@ export const molGetSceneOutputSchema = z.object({
   scientificReviewInventory: scientificInventory.optional(),
   featureExposureNotes: z.string().optional(),
   namedColorGroupSelections: z.array(namedGroupSelection).optional(),
+  documentStorage: z
+    .discriminatedUnion('status', [
+      z.object({
+        status: z.literal('available'),
+        maxCoordinateBytes: count,
+        maxDocumentBytes: count,
+        minimumDocumentBytes: count,
+      }),
+      z.object({
+        status: z.literal('over-limit'),
+        maxCoordinateBytes: count,
+        maxDocumentBytes: count,
+        code: z.enum(['MVS_VIEW_TOO_LARGE', 'MVS_DOCUMENT_TOO_LARGE']),
+        message: z.string(),
+      }),
+    ])
+    .optional()
+    .describe(
+      'Storage limits before authoring. The finished scene and preview also count toward the document limit.'
+    ),
 });
+export const molGetSceneOutputSchema = fullSceneOutputSchema
+  .partial({
+    scene: true,
+    renderProfileGuidance: true,
+    limitations: true,
+    guidance: true,
+    native: true,
+  })
+  .extend({
+    sceneSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    activeIndex: count.optional(),
+    viewCount: count.optional(),
+    molecularConnections: z.array(molecularConnectionOutputSchema).optional(),
+    molecularConnectionSummary: molecularConnectionSummaryOutputSchema.optional(),
+  });
 export const molApplySceneOutputSchema = molGetSceneOutputSchema
   .omit({
     documentOwner: true,
     documentReference: true,
+    documentStorage: true,
   })
   .extend({
     rendered: z.literal(true),
   });
-export const molAlignStructuresOutputSchema = molApplySceneOutputSchema.extend({ alignment });
+export const molAlignStructuresOutputSchema = fullSceneOutputSchema
+  .omit({ documentOwner: true, documentReference: true })
+  .extend({ rendered: z.literal(true), alignment });
 export const molSaveToNotebookOutputSchema = z.object({
   ok: z.literal(true),
   referenceId: z.string(),
@@ -573,6 +645,10 @@ export const molActivateViewOutputSchema = z.union([
     structureViewId: z.string(),
     panelId: z.string(),
     tabId: z.string(),
+    viewHandle: z.string().optional(),
+    label: z.string().optional(),
+    viewerStatus: structureViewerStatusSchema.optional(),
+    stateError: z.string().optional(),
   }),
   z.object({
     ok: z.literal(true),
@@ -587,7 +663,7 @@ export const molSaveViewOutputSchema = z.object({
   structureViewId: z.string(),
   documentReference: molecularDocumentReferenceSchema,
   activeViewReference: molecularDocumentReferenceSchema,
-  inlineLink: z.string(),
+  inlineLink: z.string().optional(),
   molecularDocumentId: z.string().uuid(),
   molecularDocumentReference: molecularDocumentReferenceSchema,
   molecularDocumentProjectId: z.string(),
@@ -675,31 +751,13 @@ const sourceRef = z.union([
   urlStructureReferenceOutputSchema,
   z.object({ kind: z.literal('data'), format: z.enum(['pdb', 'cif']), byteLength: count }),
 ]);
-export const molOpenTabOutputSchema = z.union([
-  z.object({
-    ok: z.literal(true),
-    tabId: z.string(),
-    structureViewId: z.string().optional(),
-    documentReference: molecularDocumentReferenceSchema,
-    viewerStatus: z.literal('loading'),
-  }),
-  z.object({
-    ok: z.literal(true),
-    tabId: z.string(),
-    label: z.string(),
-    structureViewId: z.string(),
-    source: sourceRef,
-    viewerStatus: z.literal('loading'),
-    next: z.string(),
-  }),
-  z.object({
-    ok: z.literal(true),
-    viewerId: z.string(),
-    tabId: z.string(),
-    label: z.string(),
-    source: sourceRef.nullable(),
-  }),
-]);
+export const molOpenTabOutputSchema = z.object({
+  ok: z.literal(true),
+  ...structureOpenOutputFields,
+  documentReference: molecularDocumentReferenceSchema.optional(),
+  viewerId: z.string().optional(),
+  source: sourceRef.nullable().optional(),
+});
 export const molOpenDrawerOutputSchema = z.object({
   ok: z.literal(true),
   status: z.enum(['idle', 'resolving', 'rendering', 'ready', 'no_match', 'error']),

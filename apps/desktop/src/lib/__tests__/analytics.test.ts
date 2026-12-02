@@ -1361,6 +1361,29 @@ describe('renderer analytics', () => {
     });
   });
 
+  it('bundles replay and SDK extensions so the renderer never downloads analytics scripts', async () => {
+    installBridge();
+    const { buildDesktopPostHogConfig } = await loadAnalyticsOwnerForTest();
+    const config = buildDesktopPostHogConfig('https://us.i.posthog.com', 'phc_0123456789abcdef');
+    const extensions = (
+      window as unknown as {
+        __PosthogExtensions__?: {
+          initSessionRecording?: unknown;
+          rrweb?: { record?: unknown };
+          errorWrappingFunctions?: unknown;
+          initDeadClicksAutocapture?: unknown;
+          postHogWebVitalsCallbacks?: unknown;
+        };
+      }
+    ).__PosthogExtensions__;
+    expect(config.disable_external_dependency_loading).toBe(true);
+    expect(typeof extensions?.initSessionRecording).toBe('function');
+    expect(typeof extensions?.rrweb?.record).toBe('function');
+    expect(extensions?.errorWrappingFunctions).toBeDefined();
+    expect(typeof extensions?.initDeadClicksAutocapture).toBe('function');
+    expect(extensions?.postHogWebVitalsCallbacks).toBeDefined();
+  });
+
   it('runs every event through the final fail-closed SDK sanitizer', async () => {
     installBridge();
     const { buildDesktopPostHogConfig } = await loadAnalyticsOwnerForTest();
@@ -1439,6 +1462,38 @@ describe('renderer analytics', () => {
     });
     expect(config).toHaveProperty('session_recording');
   });
+
+  it.each([
+    { buildKind: 'test', synthetic: false, actor: 'user', expected: 'private' },
+    { buildKind: 'unknown', synthetic: false, actor: 'user', expected: 'unknown' },
+    { buildKind: 'test', synthetic: true, actor: 'canary', expected: 'synthetic' },
+  ] as const)(
+    'keeps $expected runtime provenance on renderer custom and SDK events',
+    async ({ buildKind, synthetic, actor, expected }) => {
+      vi.stubGlobal('__DNAFORGE_APP_BUILD__', { kind: buildKind });
+      installBridge({
+        getRuntimeConfig: vi.fn(async () => ({
+          ...testRuntimeConfig(),
+          environment: 'production',
+          isSynthetic: synthetic,
+          telemetryActor: actor,
+        })),
+      });
+      const analytics = await initializeAndEnable();
+      analytics.trackRendererEvent('screen_viewed', { feature_area: 'navigation' });
+      expect(mockPosthog.capture).toHaveBeenCalledWith(
+        'screen_viewed',
+        expect.objectContaining({ runtime_origin_class: expected })
+      );
+      const config = mockPosthog.init.mock.calls.at(-1)?.[1];
+      expect(
+        config?.before_send?.({
+          event: '$autocapture',
+          properties: { $elements: [], runtime_origin_class: '/private/reference.gb' },
+        })?.properties
+      ).toMatchObject({ runtime_origin_class: expected });
+    }
+  );
 
   it('stamps environment and actor onto SDK events the sanitizer strips ', async () => {
     installBridge();
@@ -2503,5 +2558,50 @@ describe('renderer analytics', () => {
     });
     expect(analytics.isAnalyticsCaptureReady()).toBe(false);
     expect(analytics.getAnalyticsCaptureGeneration()).toBeGreaterThan(afterOptIn);
+  });
+
+  it('captures registered Sanger read lifecycle metadata without losing original correlation or clocks', async () => {
+    installBridge();
+    const { trackRendererEvent } = await initializeAndEnable();
+    mockPosthog.capture.mockClear();
+    const properties = {
+      feature_area: 'file',
+      operation_id: '660e8400-e29b-41d4-a716-446655440001',
+      sanger_read_revision_id: '660e8400-e29b-41d4-a716-446655440002',
+      sanger_view_id: '660e8400-e29b-41d4-a716-446655440003',
+      viewport_operation_id: '660e8400-e29b-41d4-a716-446655440004',
+      sanger_stage: 'viewport_failed',
+      sanger_origin: 'initial_read',
+      sanger_classification: 'decoded_ab1',
+      sanger_reason: 'renderer',
+      sanger_viewport_kind: 'zoom',
+      sanger_started_at_ms: 1_784_985_600_000,
+      sanger_parse_started_at_ms: 1_784_985_600_010,
+      sanger_view_started_at_ms: 1_784_985_600_020,
+      viewport_started_at_ms: 1_784_985_600_030,
+      occurred_at_ms: 1_784_985_600_040,
+      sanger_trace_available: true,
+      sanger_quality_available: true,
+      sanger_trace_visible: false,
+      sanger_quality_visible: false,
+      sanger_bases_visible: false,
+    } as const;
+    expect(
+      trackRendererEvent('sanger_read_stage', properties),
+      'SANGER_READ_STAGE_RENDERER_INGRESS_REJECTED'
+    ).toBe(true);
+    const captured = mockPosthog.capture.mock.calls.filter(
+      ([event]) => event === 'sanger_read_stage'
+    );
+    expect(captured, 'SANGER_READ_STAGE_PERMITTED_CAPTURE_REQUIRED').toHaveLength(1);
+    for (const [key, value] of Object.entries(properties)) {
+      expect(captured[0]?.[1], `SANGER_DECLARED_PROPERTY_MUST_REMAIN_EXACT:${key}`).toHaveProperty(
+        key,
+        value
+      );
+    }
+    expect(
+      mockPosthog.capture.mock.calls.filter(([event]) => event === 'telemetry_payload_rejected')
+    ).toEqual([]);
   });
 });

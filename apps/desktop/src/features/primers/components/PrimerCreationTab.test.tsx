@@ -1,6 +1,11 @@
 /** @vitest-environment jsdom */
+import 'fake-indexeddb/auto';
+import {
+  flushPendingUnsavedDraftWrites,
+  readUnsavedDraft,
+} from '../../../lib/unsaved-draft-recovery';
 import { documentLifecycle } from '../../../shared/document-lifecycle';
-import { isTabDirty } from '../../canvas/public/artifact-document-lifecycle';
+import { isTabDirty } from '../../canvas/artifact-document-lifecycle';
 
 import { userMessage } from '@waypoint/user-messages';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -11,6 +16,7 @@ import { useDesignStore } from '../../design/public/store';
 import type { SequenceDesign } from '../../design/public/types';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
 import { peekEntityDetailsSession } from '../../entity-details/public/session';
+import '../../assembly/components/PrimerAssemblyUses';
 import { PrimerCreationTab } from './PrimerCreationTab';
 import { PrimerPublicationPendingError } from '../primer-artifact-service';
 import { useAuthStore } from '../../../stores/auth-store';
@@ -82,7 +88,8 @@ vi.mock('../../../components/confirm-dialog-store', () => ({
   confirmDialog: commandMocks.confirmDialog,
 }));
 
-vi.mock('../../lims/operations', () => ({
+vi.mock('../../lims/operations', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lims/operations')>()),
   getLimsSchemas: commandMocks.listSchemas,
   getLimsEntityHistory: async () => [],
   queryLimsPendingRefs: async () => [],
@@ -381,6 +388,92 @@ describe('PrimerCreationTab', () => {
     expect(screen.queryByRole('combobox', { name: 'Add schema field' })).not.toBeInTheDocument();
   });
 
+  it('saves a new primer with its details closed and restores its custom fields from recovery', async () => {
+    commandMocks.createPrimer.mockResolvedValue({
+      artifactPath: '/workspace/project/Kept.primer.json',
+      artifact: { name: 'Kept' },
+    });
+    const first = render(<PrimerCreationTab tab={tab} panelId="main" />);
+    await waitFor(() => expect(commandMocks.listSchemas).toHaveBeenCalled());
+    fireEvent.click(screen.getByTestId('primer-schema-select'));
+    fireEvent.click(await screen.findByRole('option', { name: 'qPCR primer' }));
+    fireEvent.change(screen.getByTestId('entity-schema-field-assayId'), {
+      target: { value: 'hidden-field' },
+    });
+    fireEvent.change(screen.getByTestId('primer-name-input'), { target: { value: 'Kept' } });
+    fireEvent.change(screen.getByTestId('primer-sequence-input'), {
+      target: { value: 'ATCGATCG' },
+    });
+    fireEvent.click(screen.getByTestId('primer-toolbar-metadata'));
+    const target = { kind: 'tab', tabId: tab.id } as const;
+    expect(documentLifecycle.has(target, tab.id)).toBe(true);
+    const key = 'new:' + tab.id;
+    await flushPendingUnsavedDraftWrites([key]);
+    const entry = await readUnsavedDraft<{ fields: Record<string, string> }>(key);
+    expect(entry).toBeDefined();
+    first.unmount();
+    render(
+      <PrimerCreationTab tab={{ ...tab, recoveredDraft: entry!.payload.fields }} panelId="main" />
+    );
+    expect(await screen.findByTestId('entity-schema-field-assayId')).toHaveValue('hidden-field');
+    fireEvent.click(screen.getByTestId('primer-toolbar-metadata'));
+    await act(async () => expect(await documentLifecycle.save(target, tab.id, 'all')).toBe(true));
+    expect(commandMocks.createPrimer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Kept',
+        sequence: 'ATCGATCG',
+        entityFields: { assayId: 'hidden-field' },
+      })
+    );
+  });
+
+  it('retries an edit made during first save against the same published primer after recovery', async () => {
+    const path = '/workspace/project/oligos/First.primer.json';
+    const artifact = await buildPrimerArtifact({
+      id: 'primer-first-save',
+      catalogNumber: 'P-4',
+      name: 'First',
+      sequence: 'ATCGATCG',
+      workspaceRoot: '/workspace/project',
+      artifactPath: path,
+      source: 'manual',
+    });
+    const publication = Promise.withResolvers<unknown>();
+    commandMocks.createPrimer.mockReturnValueOnce(publication.promise);
+    const first = render(<PrimerCreationTab tab={tab} panelId="main" />);
+    await waitFor(() => expect(commandMocks.listSchemas).toHaveBeenCalled());
+    fireEvent.change(screen.getByTestId('primer-name-input'), { target: { value: 'First' } });
+    fireEvent.change(screen.getByTestId('primer-sequence-input'), {
+      target: { value: 'ATCGATCG' },
+    });
+    const target = { kind: 'tab', tabId: tab.id } as const;
+    const saving = documentLifecycle.save(target, tab.id);
+    await waitFor(() => expect(commandMocks.createPrimer).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByTestId('primer-name-input'), { target: { value: 'Second' } });
+    publication.resolve({ created: true, artifactPath: path, artifact });
+    await act(async () => expect(await saving).toBe(false));
+    const key = 'new:' + tab.id;
+    await flushPendingUnsavedDraftWrites([key]);
+    const entry = await readUnsavedDraft<{ fields: Record<string, string> }>(key);
+    first.unmount();
+    commandMocks.updateArtifactContent.mockResolvedValue({
+      artifactPath: path,
+      artifact: { ...artifact, name: 'Second' },
+    });
+    render(
+      <PrimerCreationTab tab={{ ...tab, recoveredDraft: entry!.payload.fields }} panelId="main" />
+    );
+    await act(async () => expect(await documentLifecycle.save(target, tab.id, 'all')).toBe(true));
+    expect(commandMocks.createPrimer).toHaveBeenCalledTimes(1);
+    expect(commandMocks.updateArtifactContent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Second',
+        artifactPath: path,
+        expectedArtifactRevision: artifact.artifactRevision,
+      })
+    );
+  });
+
   it('switches to a primer-derived schema and saves its revision plus entered fields', async () => {
     commandMocks.createPrimer.mockResolvedValue({
       artifactPath: '/workspace/project/oligos/qPCR_F1.primer.json',
@@ -415,6 +508,7 @@ describe('PrimerCreationTab', () => {
         })
       )
     );
+    await waitFor(() => expect(useCanvasStore.getState().panels.main.tabs).toHaveLength(0));
   });
 
   it('saves one unbound file-authoritative primer and closes only its draft tab', async () => {
@@ -432,6 +526,9 @@ describe('PrimerCreationTab', () => {
     fireEvent.change(screen.getByTestId('primer-name-input'), {
       target: { value: 'Library_F1' },
     });
+    const recoveryKey = `new:${tab.id}`;
+    await flushPendingUnsavedDraftWrites([recoveryKey]);
+    expect(await readUnsavedDraft(recoveryKey)).toBeDefined();
     fireEvent.click(screen.getByRole('button', { name: 'Save Primer' }));
 
     await waitFor(() => {
@@ -452,7 +549,8 @@ describe('PrimerCreationTab', () => {
         })
       );
     });
-    expect(useCanvasStore.getState().panels.main.tabs).toHaveLength(0);
+    await waitFor(() => expect(useCanvasStore.getState().panels.main.tabs).toHaveLength(0));
+    expect(await readUnsavedDraft(recoveryKey)).toBeUndefined();
     expect(changed).toHaveBeenCalledTimes(1);
     window.removeEventListener('waypoint:workspace-files-changed', changed);
   });
@@ -480,7 +578,26 @@ describe('PrimerCreationTab', () => {
       )
     );
     expect(screen.queryByTestId('primer-form-error')).not.toBeInTheDocument();
-    expect(useCanvasStore.getState().panels.main.tabs).toHaveLength(0);
+    await waitFor(() => expect(useCanvasStore.getState().panels.main.tabs).toHaveLength(0));
+  });
+
+  it('projects a loaded RNA oligo into the existing tab context', async () => {
+    const existing = existingPrimerRead();
+    const rnaArtifact = {
+      ...existing.artifact,
+      oligo: { ...existing.artifact.oligo, orderType: 'rna' as const },
+    };
+    commandMocks.readArtifactAtPath.mockResolvedValue({ ...existing, artifact: rnaArtifact });
+    const savedTab = existingPrimerTab();
+    useCanvasStore.setState({
+      panels: { main: { id: 'main', tabs: [savedTab], activeTabId: savedTab.id } },
+    });
+    render(<SavedPrimerHarness />);
+    await waitFor(() =>
+      expect(useCanvasStore.getState().panels.main.tabs[0].artifactDocument?.orderType).toBe('rna')
+    );
+    expect(commandMocks.updateArtifactContent).not.toHaveBeenCalled();
+    expect(commandMocks.createPrimer).not.toHaveBeenCalled();
   });
 
   it('opens an existing authoritative primer in the same editable tab', async () => {

@@ -2,7 +2,7 @@ import { preferCurrentThread } from './thread-scheduling.cjs';
 import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { parentPort } from 'node:worker_threads';
-import Database from 'better-sqlite3';
+import { openSqliteConnection } from './sqlite-connection';
 import {
   describeScientificCloudHistory,
   serializeScientificHistory,
@@ -46,11 +46,12 @@ async function execute(job: ScientificHistoryWorkerJob): Promise<void> {
     job.workspaceId < 1
   )
     throw new Error('Scientific history worker received an invalid owned job.');
-  const db = new Database(job.databasePath, {
+  const db = openSqliteConnection(job.databasePath, {
     readonly: job.kind === 'export',
     fileMustExist: true,
   });
   try {
+    if (job.kind === 'install') db.pragma('synchronous = FULL');
     db.pragma('foreign_keys = ON');
     const commit = job.kind === 'install' ? job.replicaCommit : undefined;
     const store =
