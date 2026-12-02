@@ -131,7 +131,6 @@ import {
   requestSaveAll,
   startSchemaUpdateRecovery,
   openInstallerDownloadPage,
-  _setUpdateDownloadedForTest,
 } from './auto-updater';
 import { shouldAutomaticallyRecoverNewerSchema } from './schema-update-recovery';
 import {
@@ -1224,16 +1223,11 @@ async function init(): Promise<void> {
   startMainFeaturesWithWindow(mainWindow, mainFeatureContext);
   appendBootLog('main_window_created');
 
-  if (!isQualificationEphemeralAuthEnabled()) {
-    if (!isExplicitE2eTestRuntime(process.argv, process.env.WAYPOINT_TEST)) {
-      registerProtocolScheme();
-    }
-  } else {
-    (
-      globalThis as typeof globalThis & {
-        __dnaforgeQualificationProtocolRegistrationSkipped?: boolean;
-      }
-    ).__dnaforgeQualificationProtocolRegistrationSkipped = true;
+  if (
+    !isQualificationEphemeralAuthEnabled() &&
+    !isExplicitE2eTestRuntime(process.argv, process.env.WAYPOINT_TEST)
+  ) {
+    registerProtocolScheme();
   }
   void hydrateOnLaunch();
   protocolReady = true;

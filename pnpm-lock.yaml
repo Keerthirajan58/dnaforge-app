@@ -80,10 +80,10 @@ patchedDependencies:
     hash: dsjognbkpv6wkhakdo2eaypukm
     path: patches/@openai__codex-sdk@0.144.5.patch
   '@xterm/addon-webgl@0.19.0':
-    hash: ibpjre3c7du3mw4o2old2lzwhy
+    hash: nvojikpi7rqpun33xop5ulbpri
     path: patches/@xterm__addon-webgl@0.19.0.patch
   '@xterm/xterm@6.0.0':
-    hash: 535bwlbzuzs7vpfpv2f7g3x3fu
+    hash: zpyqicns7u5dkucbsutrunra5q
     path: patches/@xterm__xterm@6.0.0.patch
   app-builder-lib@26.15.3:
     hash: 3tljalbw2iwhe6krb2ajos6mpe
@@ -341,7 +341,7 @@ importers:
         version: 2.11.0(@opentelemetry/api@1.9.1)
       '@sentry/electron':
         specifier: 7.11.0
-        version: 7.11.0
+        version: 7.11.0(@opentelemetry/core@2.11.0(@opentelemetry/api@1.9.1))
       '@tiptap/core':
         specifier: 3.30.5
         version: 3.30.5(@tiptap/pm@3.30.5)
@@ -455,13 +455,13 @@ importers:
         version: 0.12.0
       '@xterm/addon-webgl':
         specifier: 0.19.0
-        version: 0.19.0(patch_hash=ibpjre3c7du3mw4o2old2lzwhy)
+        version: 0.19.0(patch_hash=nvojikpi7rqpun33xop5ulbpri)
       '@xterm/headless':
         specifier: 6.0.0
         version: 6.0.0
       '@xterm/xterm':
         specifier: 6.0.0
-        version: 6.0.0(patch_hash=535bwlbzuzs7vpfpv2f7g3x3fu)
+        version: 6.0.0(patch_hash=zpyqicns7u5dkucbsutrunra5q)
       ai:
         specifier: ^6.0.62
         version: 6.0.116(zod@3.25.76(patch_hash=gqcscwn2fay5vv5pth2afpav4u))
@@ -717,13 +717,6 @@ importers:
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@20.19.37)(@vitest/coverage-v8@4.1.12)(@vitest/ui@4.1.12)(jsdom@29.0.1(@noble/hashes@1.8.0))(msw@2.12.10(@types/node@20.19.37)(typescript@5.8.3))(vite@7.3.7(@types/node@20.19.37)(jiti@2.6.1)(lightningcss@1.32.0)(terser@5.46.1)(yaml@2.9.0))
 
   packages/core/api-client:
-    dependencies:
-      '@tanstack/react-query':
-        specifier: ^5.0.0
-        version: 5.90.21(react@18.3.1)
-      react:
-        specifier: ^18.0.0
-        version: 18.3.1
     devDependencies:
       typescript:
         specifier: ^5.0.0
@@ -953,25 +946,6 @@ importers:
       vitest:
         specifier: 4.1.12
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@20.19.37)(@vitest/coverage-v8@4.1.12)(@vitest/ui@4.1.12)(jsdom@29.0.1(@noble/hashes@2.4.0))(msw@2.12.10(@types/node@20.19.37)(typescript@5.8.3))(vite@7.3.7(@types/node@20.19.37)(jiti@2.6.1)(lightningcss@1.32.0)(terser@5.46.1)(yaml@2.9.0))
-
-  packages/core/strider-evals:
-    dependencies:
-      '@waypoint/agent-tools':
-        specifier: workspace:*
-        version: link:../agent-tools
-      vitest:
-        specifier: 4.1.12
-        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@20.19.37)(@vitest/coverage-v8@4.1.12)(@vitest/ui@4.1.12)(jsdom@29.0.1(@noble/hashes@2.4.0))(msw@2.12.10(@types/node@20.19.37)(typescript@5.8.3))(vite@7.3.7(@types/node@20.19.37)(jiti@2.6.1)(lightningcss@1.32.0)(terser@5.46.1)(yaml@2.9.0))
-      zod:
-        specifier: ^3.23.0
-        version: 3.25.76(patch_hash=gqcscwn2fay5vv5pth2afpav4u)
-    devDependencies:
-      '@types/node':
-        specifier: ^20.0.0
-        version: 20.19.37
-      typescript:
-        specifier: ^5.3.0
-        version: 5.8.3
 
   packages/core/user-messages: {}
 
@@ -4980,7 +4954,9 @@ packages:
   '@smithy/smithy-client@4.12.13':
     resolution: {integrity: sha512-y/Pcj1V9+qG98gyu1gvftHB7rDpdh+7kIBIggs55yGm3JdtBV8GT8IFF3a1qxZ79QnaJHX9GXzvBG6tAd+czJA==}
     engines: {node: '>=18.0.0'}
-    deprecated: Deprecated due to a bug in custom logger data redaction. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
+    deprecated: |-
+      Deprecated due to a bug in custom logger data redaction. Upgrade to the latest version. If you used a custom logger with
+        this version, review your logs and rotate any credentials or other secrets. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
 
   '@smithy/types@4.14.1':
     resolution: {integrity: sha512-59b5HtSVrVR/eYNei3BUj3DCPKD/G7EtDDe7OEJE7i7FtQFugYo6MxbotS8mVJkLNVf8gYaAlEBwwtJ9HzhWSg==}
@@ -5141,14 +5117,6 @@ packages:
   '@szmarczak/http-timer@4.0.6':
     resolution: {integrity: sha512-4BAffykYOgO+5nzBWYwE3W90sBgLJoUPRWWcL8wlyiM8IB8ipJz3UMJ9KXQd1RKQXpKp8Tutn80HZtWsu2u76w==}
     engines: {node: '>=10'}
-
-  '@tanstack/query-core@5.90.20':
-    resolution: {integrity: sha512-OMD2HLpNouXEfZJWcKeVKUgQ5n+n3A2JFmBaScpNDUqSrQSjiveC7dKMe53uJUg1nDG16ttFPz2xfilz6i2uVg==}
-
-  '@tanstack/react-query@5.90.21':
-    resolution: {integrity: sha512-0Lu6y5t+tvlTJMTO7oh5NSpJfpg/5D41LlThfepTixPYkJ0sE2Jj0m0f6yYqujBwIXlId87e234+MxG3D3g7kg==}
-    peerDependencies:
-      react: ^18 || ^19
 
   '@testing-library/dom@10.4.2':
     resolution: {integrity: sha512-yzr2S9HyAIdhz2/6qHgbs665Q7PKVcDF05vsOlHPxG1mo36gKVesdYVeDLnXgfjJ03CrKRk08knc6+E/9m8v2Q==}
@@ -14834,7 +14802,7 @@ snapshots:
     dependencies:
       '@sentry/conventions': 0.16.0
 
-  '@sentry/electron@7.11.0':
+  '@sentry/electron@7.11.0(@opentelemetry/core@2.11.0(@opentelemetry/api@1.9.1))':
     dependencies:
       '@sentry/browser': 10.47.0
       '@sentry/core': 10.75.2
@@ -15330,13 +15298,6 @@ snapshots:
   '@szmarczak/http-timer@4.0.6':
     dependencies:
       defer-to-connect: 2.0.1
-
-  '@tanstack/query-core@5.90.20': {}
-
-  '@tanstack/react-query@5.90.21(react@18.3.1)':
-    dependencies:
-      '@tanstack/query-core': 5.90.20
-      react: 18.3.1
 
   '@testing-library/dom@10.4.2':
     dependencies:
@@ -16101,11 +16062,11 @@ snapshots:
 
   '@xterm/addon-web-links@0.12.0': {}
 
-  '@xterm/addon-webgl@0.19.0(patch_hash=ibpjre3c7du3mw4o2old2lzwhy)': {}
+  '@xterm/addon-webgl@0.19.0(patch_hash=nvojikpi7rqpun33xop5ulbpri)': {}
 
   '@xterm/headless@6.0.0': {}
 
-  '@xterm/xterm@6.0.0(patch_hash=535bwlbzuzs7vpfpv2f7g3x3fu)': {}
+  '@xterm/xterm@6.0.0(patch_hash=zpyqicns7u5dkucbsutrunra5q)': {}
 
   '@yarnpkg/lockfile@1.1.0': {}
 
