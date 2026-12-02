@@ -28,6 +28,7 @@ import {
   useReducer,
   useSyncExternalStore,
 } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import type { BenchlingMigrationRunView } from './shared/benchling-migration-ipc';
 import { useAISettingsStore } from './features/ai/settings';
 import { useChatStore } from './features/ai/hooks/useChat';
@@ -150,16 +151,19 @@ import {
   stopWebGLTrace,
 } from '@waypoint/genome-renderer';
 import { useFileDrag } from './hooks/useFileDrag';
-import { useJobsSidebar } from './hooks/useJobsSidebar';
+import { useJobsBadgeCounts, useJobsRuntimeBridge, useJobsSidebar } from './hooks/useJobsSidebar';
 import { useWorkspaceLibrary } from './hooks/useWorkspaceLibrary';
 import { useWorkspaceProjectActions } from './hooks/useWorkspaceProjectActions';
-import { useAppStartup } from './hooks/useAppStartup';
+import {
+  createInitialAppStartupState,
+  reduceAppStartupState,
+  useAppStartup,
+} from './hooks/useAppStartup';
 import { useAppTestBridges } from './hooks/useAppTestBridges';
 import { useAppRuntimeCommands } from './hooks/useAppRuntimeCommands';
 import { useImportWizard } from './features/import-wizard/useImportWizard';
 import { useWorkspaceFileRelocatedRetarget } from './features/workspace/useWorkspaceFileRelocatedRetarget';
 import { ImportWizardHost } from './features/import-wizard/ImportWizardHost';
-import { TabularImportWizardHost } from './features/import-wizard/TabularImportWizardHost';
 import { QuickLookImportHost } from './components/QuickLookImportHost';
 import { EntityCreationHost } from './features/entity-creation/EntityCreationHost';
 import { openEntityCreation } from './features/entity-creation/entity-creation-store';
@@ -413,6 +417,45 @@ function getE2EParams(): { workspace?: string; openFile?: string; e2e?: boolean 
   };
 }
 
+function JobsSidebarContainer({ hostedWorkspaceId }: { readonly hostedWorkspaceId: string | null }) {
+  const managedOperationsSnapshot = useSyncExternalStore(
+    managedOperations.subscribe,
+    managedOperations.getSnapshot,
+    managedOperations.getSnapshot
+  );
+  const {
+    jobsSnapshot,
+    importingRecordedRun,
+    canImportRecordedRun,
+    handleStopWorkflow,
+    handleImportWorkflowResult,
+    handleOpenWorkflowResult,
+    handleReleaseWorkflowResult,
+    handleReconnectWorkflowOwners,
+    handleLoadWorkflowActions,
+    handleImportRecordedRun,
+  } = useJobsSidebar({
+    activeView: 'jobs',
+    hostedWorkspaceId,
+    managedOperationsSnapshot,
+    attachRuntime: false,
+  });
+
+  return (
+    <JobsSidebar
+      snapshot={jobsSnapshot}
+      onStop={handleStopWorkflow}
+      onImportResult={handleImportWorkflowResult}
+      onOpenResult={handleOpenWorkflowResult}
+      onReleaseResult={handleReleaseWorkflowResult}
+      onLoadActions={handleLoadWorkflowActions}
+      onImportRecordedRun={canImportRecordedRun ? handleImportRecordedRun : undefined}
+      importingRecordedRun={importingRecordedRun}
+      onReconnect={handleReconnectWorkflowOwners}
+    />
+  );
+}
+
 function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
   const { dispatchCommand } = useCommandRegistry();
   useEffect(() => {
@@ -424,9 +467,19 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
     };
   }, []);
 
-  const [shellPrepared, setShellPrepared] = useState(() => isHostedBrowserRuntime());
-  const [workspaceRestored, setWorkspaceRestored] = useState(() => isHostedBrowserRuntime());
-  const [shellError, setShellError] = useState<string | null>(null);
+  const [startupState, dispatchStartup] = useReducer(reduceAppStartupState, undefined, () =>
+    createInitialAppStartupState(isHostedBrowserRuntime())
+  );
+  const shellPrepared = startupState.phase !== 'booting';
+  const workspaceRestored =
+    startupState.phase === 'ready' ||
+    (startupState.phase === 'error' && startupState.stage === 'shell');
+  const projectCollectionRestored =
+    startupState.phase === 'ready' ||
+    (startupState.phase !== 'error' && startupState.projectCollectionRestored);
+  const onProjectCollectionRestored = useCallback(() => {
+    dispatchStartup({ type: 'project-collection-restored' });
+  }, []);
   const [isDevPanelOpen, setIsDevPanelOpen] = useState(false);
   const hostedFileInputRef = useRef<HTMLInputElement>(null);
   const [hostedHistoryOpen, setHostedHistoryOpen] = useState(false);
@@ -468,7 +521,6 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
       ),
     [benchlingMigrationDialogOpen, benchlingMigrationPlatform]
   );
-  const projectCollectionRestoredRef = useRef(false);
   const {
     snapshot: benchlingMigrationStatus,
     completedRun: completedBenchlingMigrationRun,
@@ -535,11 +587,6 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
     },
     [handleViewChange]
   );
-  const managedOperationsSnapshot = useSyncExternalStore(
-    managedOperations.subscribe,
-    managedOperations.getSnapshot,
-    managedOperations.getSnapshot
-  );
   const electronWorkspaceSession = useSyncExternalStore(
     electronWorkspaceSessionController.subscribe,
     electronWorkspaceSessionController.getState,
@@ -578,23 +625,10 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
   useEffect(() => {
     setHostedBrowserReadOpen(false);
   }, [electronWorkspaceSession.activeWorkspaceId]);
-  const {
-    jobsSnapshot,
-    jobsProjection,
-    importingRecordedRun,
-    canImportRecordedRun,
-    handleStopWorkflow,
-    handleImportWorkflowResult,
-    handleOpenWorkflowResult,
-    handleReleaseWorkflowResult,
-    handleReconnectWorkflowOwners,
-    handleLoadWorkflowActions,
-    handleImportRecordedRun,
-  } = useJobsSidebar({
-    activeView,
+  useJobsRuntimeBridge({
     hostedWorkspaceId: electronWorkspaceSession.activeWorkspaceId,
-    managedOperationsSnapshot,
   });
+  const jobsBadge = useJobsBadgeCounts();
   const unconnectedRegistry = useActionablePendingRefs();
 
   const openMigrationSettings = useCallback(() => {
@@ -714,7 +748,16 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
   const workspace = useWorkspace();
   const { path: workspacePath, loading: workspaceLoading, setWorkspacePath } = workspace;
   const { folders, addFolder, removeFolder, renameFolder, selectedPath, fileTreeRefreshToken } =
-    useWorkspaceStore();
+    useWorkspaceStore(
+      useShallow((state) => ({
+        folders: state.folders,
+        addFolder: state.addFolder,
+        removeFolder: state.removeFolder,
+        renameFolder: state.renameFolder,
+        selectedPath: state.selectedPath,
+        fileTreeRefreshToken: state.fileTreeRefreshToken,
+      }))
+    );
   const electronWorkspaceRootsKey = folders
     .map((folder) => `${folder.path}\0${folder.name}`)
     .join('\0');
@@ -724,8 +767,7 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
     y: number;
   } | null>(null);
 
-  const { library, libraryLoaded, libraryLoadError, mountedProjects, projectHomeProject } =
-    useWorkspaceLibrary({
+  const { library, libraryLoadError, mountedProjects, projectHomeProject } = useWorkspaceLibrary({
       shellPrepared,
       workspacePath,
       folders,
@@ -823,7 +865,7 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
         });
       }
     } catch {}
-  }, [setWorkspacePath, workspacePath]);
+  }, []);
 
   useEffect(() => {
     if (import.meta.env.DEV !== true) return;
@@ -1627,7 +1669,8 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
     setHostedStatus,
     setHostedBrowserReadOpen,
     hostedFileInputRef,
-    projectCollectionRestoredRef,
+    projectCollectionRestored,
+    onProjectCollectionRestored,
     handleFileSelect,
     reconcileChangedWorkspace,
     handleCreateEntity,
@@ -1646,16 +1689,10 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
     artifactTitleFromCreationContext,
   });
   useAppStartup({
-    shellPrepared,
-    setShellPrepared,
-    shellError,
-    setShellError,
-    workspaceRestored,
-    setWorkspaceRestored,
+    startupState,
+    dispatchStartup,
     workspaceLoading,
     workspaceError: workspace.error,
-    libraryLoaded,
-    projectCollectionRestoredRef,
     onShellReady,
     optionalSetupStarted,
     devScenarioRuntimeEnabled: DEV_SCENARIO_RUNTIME_ENABLED,
@@ -1771,11 +1808,15 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
     [openAssistantSettings, configureAssistantHost]
   );
 
-  if (shellError || !shellPrepared || !workspaceRestored) {
+  if (startupState.phase !== 'ready') {
     return (
       <StartupSurface
-        stage={!workspaceRestored ? 'workspace' : 'shell'}
-        error={shellError ?? (!workspaceRestored ? (workspace.error ?? libraryLoadError) : null)}
+        stage={startupState.phase === 'error' ? startupState.stage : 'workspace'}
+        error={
+          startupState.phase === 'error'
+            ? startupState.error
+            : (workspace.error ?? libraryLoadError)
+        }
       />
     );
   }
@@ -1838,8 +1879,8 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
               : undefined
           }
           toolboxBadge={toolboxBadge}
-          jobsActiveCount={jobsProjection.activeCount}
-          jobsAttentionCount={jobsProjection.attentionCount}
+          jobsActiveCount={jobsBadge.activeCount}
+          jobsAttentionCount={jobsBadge.attentionCount}
           limsAttentionCount={unconnectedRegistry.entityIds.length}
           devActions={
             ActivityBarDevButtons && DEV_SURFACES.devScenarios ? (
@@ -1877,17 +1918,7 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
             ) : activeView === 'search' ? (
               <SearchPanel onClose={() => handleViewChange('files')} />
             ) : activeView === 'jobs' ? (
-              <JobsSidebar
-                snapshot={jobsSnapshot}
-                onStop={handleStopWorkflow}
-                onImportResult={handleImportWorkflowResult}
-                onOpenResult={handleOpenWorkflowResult}
-                onReleaseResult={handleReleaseWorkflowResult}
-                onLoadActions={handleLoadWorkflowActions}
-                onImportRecordedRun={canImportRecordedRun ? handleImportRecordedRun : undefined}
-                importingRecordedRun={importingRecordedRun}
-                onReconnect={handleReconnectWorkflowOwners}
-              />
+              <JobsSidebarContainer hostedWorkspaceId={electronWorkspaceSession.activeWorkspaceId} />
             ) : activeView === 'source-control' ? (
               <SourceControlPanel />
             ) : (
@@ -2055,9 +2086,6 @@ function App({ onShellReady }: { onShellReady?: () => Promise<void> } = {}) {
         <ImportWizardHost />
 
         <QuickLookImportHost onDestinationCommit={handleQuickLookDestinationCommit} />
-
-        {}
-        <TabularImportWizardHost />
 
         {}
         <EntityCreationHost

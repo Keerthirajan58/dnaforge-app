@@ -728,6 +728,8 @@ export const USER_MESSAGES = {
   'import.nothing': 'Nothing to import',
   'import.chooseDestination': 'Choose a destination',
   'import.selectAtLeastOneFile': 'Select at least one file',
+  'import.chatAttachFailed':
+    'Imported files were saved, but could not be attached to chat automatically.',
   'import.nothingImportable': 'Nothing importable',
   'import.alreadyImported':
     'These files are already imported. Choose Import anyway to add another copy.',
@@ -2062,6 +2064,22 @@ export const USER_MESSAGES = {
   'dialog.recover-saved-history-and-drafts': 'Recover saved history and drafts',
   'dialog.recover': 'Recover',
   'dialog.enable-cloud-backup-to-share': 'Enable cloud backup to share?',
+  'dialog.enable-cloud-backup': 'Enable cloud backup?',
+  'dialog.enable-cloud-backup-action': 'Enable cloud backup',
+  'dialog.remove-cloud-copy': 'Remove cloud copy?',
+  'dialog.remove-cloud-copy-message':
+    'Remove the cloud copy for this project? Local files stay on this device, share links stop working, and cloud backup will pause.',
+  'dialog.remove-cloud-copy-action': 'Remove cloud copy',
+  'dialog.upload-local-version': 'Upload local version?',
+  'dialog.upload-local-changes-as-new-cloud-version':
+    'Upload local changes as the new cloud version?',
+  'dialog.upload-local-version-action': 'Upload local changes',
+  'dialog.discard-import-changes': 'Discard import changes?',
+  'dialog.discard-changes-to-this-import': 'Discard changes to this import?',
+  'dialog.discard-changes-to-this-import-plan': 'Discard changes to this import plan?',
+  'dialog.discard-changes': 'Discard changes',
+  'dialog.undo-import': 'Undo import?',
+  'dialog.undo-import-action': 'Undo import',
   'dialog.enable-continue': 'Enable & continue',
   'dialog.update-an-attached-primer': 'Update an attached primer?',
   'dialog.update-sequence': 'Update sequence',
@@ -2782,6 +2800,8 @@ export const USER_MESSAGE_TEMPLATES = {
   'dialog.switch-to-value': 'Switch to {value0}?',
   'dialog.free-port-value': 'Free port {value0}?',
   'dialog.value-without-saving': '{value0} Without Saving',
+  'dialog.enable-cloud-backup-for-project': 'Enable cloud backup for this project?\n\n{value0}',
+  'dialog.undo-import-from-source': 'Undo import from {value0}?',
 } as const;
 
 declare const userMessageBrand: unique symbol;
