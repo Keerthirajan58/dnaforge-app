@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -813,7 +814,11 @@ class RemoteRangeService:
                         payload,
                     )
             except Exception:
-                pass
+                logging.getLogger(__name__).warning(
+                    "Failed to persist remote range cache entry for %s",
+                    source_key,
+                    exc_info=True,
+                )
             finally:
                 self._persistence_queued_bytes -= len(payload)
                 self._persistence_queue.task_done()
